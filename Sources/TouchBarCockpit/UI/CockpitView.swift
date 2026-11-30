@@ -2360,7 +2360,8 @@ final class CockpitView: NSView {
 
         // Crisp centered pill label so you immediately know which harness is waiting
         let label = "✦  \(agent.uppercased()) WAITING FOR YOUR TURN"
-        let pillW: CGFloat = 248
+        let textW = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .bold)]).width
+        let pillW: CGFloat = min(bounds.width - 40, max(248, ceil(textW) + 28))
         let pillRect = CGRect(x: bounds.midX - pillW / 2.0, y: 5, width: pillW, height: 20)
         let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
         ctx.saveGState()

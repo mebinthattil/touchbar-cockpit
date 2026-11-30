@@ -133,6 +133,14 @@ build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --flash "Build"
 * **Claude Code (`~/.claude/settings.json`):** Add `Stop` and `Notification` hooks calling `Scripts/notify-agent-ready.sh Claude`.
 * **Codex (`~/.codex/config.toml`):** Point `notify` to `Scripts/codex-notify-wrapper.sh` (preserves Codex Computer Use's `turn-ended` hook if installed).
 
+### Remote SSH Agent Alerts (Zero-Polling Authenticated Unix Socket)
+
+`TouchBarCockpit` also hosts an event-driven (kqueue, 0% idle CPU) local Unix socket at `~/.cache/touchbar-cockpit/alert.sock` (`0600` socket inside a `0700` dir) authenticated with an auto-generated 256-bit shared token (`~/.cache/touchbar-cockpit/alert.token`, `0600`).
+
+* Forward remote loopback TCP into the local socket via OpenSSH (`RemoteForward 127.0.0.1:47891 ~/.cache/touchbar-cockpit/alert.sock`) — zero TCP ports opened on macOS and zero stale Unix sockets on remote hosts after disconnects.
+* Remote `agy`, Claude Code, and Codex hooks send a single fire-and-forget line (`v1 <64-hex-token> <agent>\n`) to `127.0.0.1:47891` (verified in constant time, label-sanitized, and rate-limited).
+* If using the `ghostty-warp` setup, running `gw-ssh-setup <host>` installs `~/.local/bin/gw-notify-ready`, syncs the `0600` token over stdin, and registers hooks for `agy`, Claude Code, and Codex automatically.
+
 ---
 
 ## Project Structure
@@ -143,6 +151,7 @@ Sources/
 └── TouchBarCockpit/
     ├── main.swift                  # Bootstrap, single-instance guard, --flash & --render-screenshots CLI
     ├── AppDelegate.swift           # Coalesced 1 Hz loop, event-driven Fn toggle, sleep/wake & terminal focus observers
+    ├── RemoteAlertSocketServer.swift # Zero-polling kqueue Unix socket listener for token-authenticated SSH agent alerts
     ├── Telemetry/                  # CPUSampler, MemorySampler, ThermalSampler, PowerSampler, NetworkSampler, AudioSpectrumTap
     ├── Controls/                   # AudioController, BrightnessController, MediaController, KeepAwakeManager
     └── UI/                         # TouchBarController, CockpitView (CoreGraphics OLED renderer + multi-touch gestures)

@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let powerSampler = PowerSampler()
     private let networkSampler = NetworkSampler()
     private let audioSpectrumTap = AudioSpectrumTap()
+    private let remoteAlertServer = RemoteAlertSocketServer()
 
     private var metrics = SystemMetrics()
     private var telemetryTimer: Timer?
@@ -38,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupSystemObservers()
         setupFnKeyMonitor()
         setupAgentNotificationObserver()
+        setupRemoteAlertServer()
 
         audioSpectrumTap.onUpdate = { [weak self] bands, isActive in
             self?.touchBarController.updateWaveform(bands: bands, isActive: isActive)
@@ -80,6 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let m = localFlagsMonitor { NSEvent.removeMonitor(m) }
         if let m = globalKeyMonitor { NSEvent.removeMonitor(m) }
         DistributedNotificationCenter.default().removeObserver(self)
+        remoteAlertServer.stop()
         KeepAwakeManager.shared.disable()
         touchBarController.dismiss()
     }
@@ -275,6 +278,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.touchBarController.triggerAgentFlash(agent: agent)
         }
+    }
+
+    // MARK: - Remote SSH Agent Alerts (Zero-Polling Authenticated Unix Socket)
+    private func setupRemoteAlertServer() {
+        remoteAlertServer.onAgentReady = { [weak self] agent in
+            guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
+            self.touchBarController.triggerAgentFlash(agent: agent)
+        }
+        remoteAlertServer.start()
     }
 
     // MARK: - Callbacks & Sleep/Wake Resilience
