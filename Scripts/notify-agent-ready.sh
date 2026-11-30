@@ -20,6 +20,8 @@ if [[ "$PAYLOAD" != *"USER_CANCELED"* ]]; then
     fi
 fi
 
-# Always return valid non-blocking JSON for agy/claude hooks
-printf '{"decision":"allow"}\n'
+# Only agy expects {"decision":"allow"}; Claude Code Stop hooks reject decision:"allow" (exit 0 + empty stdout allows cleanly)
+case "$AGENT" in
+    agy|agy*) printf '{"decision":"allow"}\n' ;;
+esac
 exit 0
