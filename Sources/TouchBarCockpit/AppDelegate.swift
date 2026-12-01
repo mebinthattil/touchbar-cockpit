@@ -386,12 +386,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Minimal Menu Bar Control
     private func setupStatusBar() {
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let btn = statusItem.button {
-            let img = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: "TouchBarCockpit")
-            img?.isTemplate = true
-            btn.image = img
-        }
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        updateStatusBarIcon()
 
         let menu = NSMenu()
         menu.delegate = self
@@ -430,6 +426,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    private func updateStatusBarIcon() {
+        guard let btn = statusItem?.button else { return }
+        btn.image = Self.makeTouchBarMenuIcon(paused: isPaused)
+        btn.imagePosition = .imageOnly
+    }
+
+    /// Draws a crisp macOS template menu bar icon depicting a Touch Bar strip with live telemetry
+    /// indicators sitting above a minimalist MacBook keyboard row.
+    private static func makeTouchBarMenuIcon(paused: Bool) -> NSImage {
+        let img = NSImage(size: NSSize(width: 24, height: 18), flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+
+            let barRect = CGRect(x: 1.5, y: 8.2, width: 21.0, height: 7.4)
+            let barPath = CGPath(roundedRect: barRect, cornerWidth: 2.3, cornerHeight: 2.3, transform: nil)
+
+            if paused {
+                // Hollow dimmed Touch Bar strip when paused (native macOS bar active)
+                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.48).cgColor)
+                ctx.setLineWidth(1.35)
+                ctx.addPath(barPath)
+                ctx.strokePath()
+            } else {
+                // Solid OLED Touch Bar strip with crisp knocked-out telemetry bar, core/EQ bars & status dot
+                ctx.setFillColor(NSColor.black.cgColor)
+                let combined = CGMutablePath()
+                combined.addPath(barPath)
+
+                let midY = barRect.midY
+                let cutouts: [CGRect] = [
+                    CGRect(x: 3.7,  y: midY - 0.9, width: 5.3,  height: 1.8), // telemetry gauge
+                    CGRect(x: 10.8, y: midY - 1.5, width: 1.35, height: 3.0), // bar 1
+                    CGRect(x: 12.9, y: midY - 2.3, width: 1.35, height: 4.6), // bar 2
+                    CGRect(x: 15.0, y: midY - 1.8, width: 1.35, height: 3.6), // bar 3
+                    CGRect(x: 18.1, y: midY - 1.05, width: 2.1, height: 2.1)  // live status dot
+                ]
+                for (i, cr) in cutouts.enumerated() {
+                    if i == cutouts.count - 1 {
+                        combined.addEllipse(in: cr)
+                    } else {
+                        combined.addPath(CGPath(roundedRect: cr, cornerWidth: 0.65, cornerHeight: 0.65, transform: nil))
+                    }
+                }
+                ctx.addPath(combined)
+                ctx.fillPath(using: .evenOdd)
+            }
+
+            // Minimalist 5-key MacBook keyboard row underneath the Touch Bar
+            let keyAlpha: CGFloat = paused ? 0.30 : 0.55
+            ctx.setFillColor(NSColor.black.withAlphaComponent(keyAlpha).cgColor)
+            let keyY: CGFloat = 2.8
+            let keyH: CGFloat = 2.6
+            let keyW: CGFloat = 3.3
+            let keyGap: CGFloat = 1.05
+            for i in 0..<5 {
+                let kx = 1.65 + CGFloat(i) * (keyW + keyGap)
+                let kr = CGRect(x: kx, y: keyY, width: keyW, height: keyH)
+                ctx.addPath(CGPath(roundedRect: kr, cornerWidth: 0.85, cornerHeight: 0.85, transform: nil))
+                ctx.fillPath()
+            }
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = paused ? "TouchBarCockpit (Paused)" : "TouchBarCockpit"
+        return img
     }
 
     // MARK: - NSMenuDelegate (Update menu items only when actually opened — zero idle churn)
@@ -497,11 +559,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             audioSpectrumTap.checkOutputActivity()
             pauseMenuItem.title = "Pause (Restore Native Bar)"
         }
+        updateStatusBarIcon()
     }
 
     @objc private func reattachNow() {
         isPaused = false
         pauseMenuItem.title = "Pause (Restore Native Bar)"
+        updateStatusBarIcon()
         touchBarController.present()
         if telemetryTimer == nil {
             startTelemetryTimer()

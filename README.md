@@ -71,7 +71,7 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 | **Long-press anywhere (~0.4s)** | Pause media & open auto-dismissing Media Overlay |
 | **Single-tap `Fn`** | Pause cockpit & restore macOS's native Touch Bar (tap `Fn` again to resume) |
 | **Single-tap any cockpit panel** | Show inline breakdown (top CPU/RAM procs, peak temp/fan, PD power, VPN/proxy) |
-| **Menu bar waveform icon** | Live summary, Keep Awake (`IOPMAssertion`), Pause/Resume, Re-attach, Quit |
+| **Menu bar Touch Bar icon** | Live summary, Keep Awake (`IOPMAssertion`), Pause/Resume, Re-attach, Quit |
 
 ---
 
@@ -115,7 +115,7 @@ open build/TouchBarCockpit.app
 ```
 
 ### Recommended One-Time Setup
-1. **Accessibility (for native macOS HUD popups & zero-polling `Fn` tap):** Click the menu bar waveform icon → **Enable macOS HUD Popup (Grant Accessibility)...** and enable `TouchBarCockpit`.
+1. **Accessibility (for native macOS HUD popups & zero-polling `Fn` tap):** Click the menu bar Touch Bar icon → **Enable macOS HUD Popup (Grant Accessibility)...** and enable `TouchBarCockpit`.
 2. **Disable `Fn` Emoji Picker (optional):** If tapping `Fn` opens macOS's Emoji picker, set **System Settings → Keyboard → Press 🌐 key to → Do Nothing** (or run `defaults write com.apple.HIToolbox AppleFnUsageType -int 0`).
 3. **System Audio Recording Only & Automation:** macOS will prompt once when you play audio (for the live FFT waveform) and once when opening Media Overlay with Apple Music or Spotify (for album art & scrubbing).
 
