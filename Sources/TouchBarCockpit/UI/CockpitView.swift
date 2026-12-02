@@ -11,6 +11,7 @@ final class CockpitView: NSView {
         case thermal
         case power
         case network
+        case agent
     }
 
     private enum ActiveHUD {
@@ -84,8 +85,21 @@ final class CockpitView: NSView {
     // Persistent Coding Agent Waiting Banner (replaces M2 Thermal slot after 3s amber flash until terminal focused)
     private var waitingAgentName: String? = nil
 
+    // Active AI Coding Harness State & Mascot Animation Timer (runs ONLY when a harness is active & visible)
+    private var agentState = AgentHarnessState()
+    private var mascotAnimTimer: Timer?
+    private var isMascotAnimationAllowed: Bool = true
+    private var previewTimeOverride: CFAbsoluteTime? = nil
+
+    var isAgentInspectorOpen: Bool {
+        if case .inspector(.agent) = activeHUD { return true }
+        return false
+    }
+
     // Callbacks
     var onFocusTerminal: (() -> Void)?
+    var onRefreshAgentStats: (() -> Void)?
+    var onCycleAgentHarness: (() -> Void)?
 
     // Cached Formatters & Symbol Images (eliminates repeated ICU / bitmap allocations per frame)
     private static let timeFormatter: DateFormatter = {
@@ -183,8 +197,81 @@ final class CockpitView: NSView {
         }
     }
 
+    func updateAgentState(_ state: AgentHarnessState) {
+        let prevHarness = self.agentState.activeHarness
+        self.agentState = state
+        configureMascotTimer()
+
+        switch activeHUD {
+        case .none:
+            if prevHarness != state.activeHarness {
+                // Split or unsplit the Power/Battery panel cleanly
+                setNeedsDisplay(panelRects(for: bounds).power)
+            } else if state.activeHarness != nil {
+                setNeedsDisplay(mascotSlotRect(in: panelRects(for: bounds).power))
+            }
+        case .inspector(.agent):
+            if state.activeHarness == nil {
+                dismissActiveHUD()
+            } else {
+                needsDisplay = true
+            }
+        default:
+            break
+        }
+    }
+
+    func setMascotAnimationAllowed(_ allowed: Bool) {
+        isMascotAnimationAllowed = allowed
+        configureMascotTimer()
+    }
+
+    private func mascotSlotRect(in powerRect: NSRect) -> NSRect {
+        let splitX = floor(powerRect.minX + powerRect.width * 0.50)
+        return NSRect(x: splitX + 1, y: powerRect.minY, width: max(20, powerRect.maxX - splitX - 1), height: powerRect.height)
+    }
+
+    /// Runs a lightweight ~15 FPS partial-rect redraw ONLY while Claude Code (Clawd mascot) is active & visible.
+    /// AGY and Codex render crisp static logos with 0 FPS / 0 idle wakeups!
+    private func configureMascotTimer() {
+        let shouldAnimate: Bool
+        if !isMascotAnimationAllowed || agentState.activeHarness != .claude {
+            shouldAnimate = false
+        } else {
+            switch activeHUD {
+            case .none, .inspector(.agent):
+                shouldAnimate = true
+            default:
+                shouldAnimate = false
+            }
+        }
+
+        if !shouldAnimate {
+            mascotAnimTimer?.invalidate()
+            mascotAnimTimer = nil
+            return
+        }
+        guard mascotAnimTimer == nil else { return }
+
+        let timer = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.agentState.activeHarness != nil else { return }
+            switch self.activeHUD {
+            case .none:
+                self.setNeedsDisplay(self.mascotSlotRect(in: self.panelRects(for: self.bounds).power))
+            case .inspector(.agent):
+                self.setNeedsDisplay(NSRect(x: 0, y: 0, width: 92, height: self.bounds.height))
+            default:
+                self.configureMascotTimer()
+            }
+        }
+        timer.tolerance = 0.015
+        RunLoop.main.add(timer, forMode: .common)
+        mascotAnimTimer = timer
+    }
+
     func showTransientToast(title: String, detail: String, accent: NSColor = .systemCyan, duration: TimeInterval = 3.0) {
         activeHUD = .infoToast(title: title, detail: detail, accent: accent)
+        configureMascotTimer()
         scheduleHUDDismiss(after: duration)
         needsDisplay = true
     }
@@ -223,6 +310,7 @@ final class CockpitView: NSView {
         isScrubbingMedia = false
         isMediaOverlayPinned = false
         activeHUD = .none
+        configureMascotTimer()
         needsDisplay = true
     }
 
@@ -260,6 +348,7 @@ final class CockpitView: NSView {
 
         let start = CFAbsoluteTimeGetCurrent()
         activeHUD = .agentFlash(agent: agent, startTime: start)
+        configureMascotTimer()
         needsDisplay = true
 
         let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
@@ -325,6 +414,7 @@ final class CockpitView: NSView {
         MediaController.shared.invalidateIfClosed()
         mediaState = MediaController.shared.lastState
         activeHUD = .media
+        configureMascotTimer()
         isMediaOverlayPinned = pinned
         mediaPressedButton = nil
         isScrubbingMedia = false
@@ -1087,12 +1177,15 @@ final class CockpitView: NSView {
         cancelSliderSyncAndEase()
         inspectorTickCount = 0
         activeHUD = .inspector(kind)
+        configureMascotTimer()
         needsDisplay = true
 
         if kind == .cpu {
             refreshTopProcesses(isCPU: true)
         } else if kind == .ram {
             refreshTopProcesses(isCPU: false)
+        } else if kind == .agent {
+            onRefreshAgentStats?()
         }
     }
 
@@ -1131,7 +1224,12 @@ final class CockpitView: NSView {
             dismissActiveHUD()
             return
         }
-        if case .inspector = activeHUD {
+        if case .inspector(let kind) = activeHUD {
+            // In Agent Inspector with 2+ running harnesses, tapping the left harness pill cycles harnesses!
+            if kind == .agent, agentState.runningHarnesses.count > 1, point.x <= 92 {
+                onCycleAgentHarness?()
+                return
+            }
             dismissActiveHUD()
             return
         }
@@ -1153,6 +1251,13 @@ final class CockpitView: NSView {
             }
             openInspector(.thermal)
         } else if rects.power.contains(point) {
+            if agentState.activeHarness != nil {
+                let splitX = floor(rects.power.minX + rects.power.width * 0.50)
+                if point.x >= splitX {
+                    openInspector(.agent)
+                    return
+                }
+            }
             openInspector(.power)
         } else if rects.network.contains(point) {
             openInspector(.network)
@@ -1450,10 +1555,8 @@ final class CockpitView: NSView {
         drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
     }
 
-    // MARK: - Panel 4: Live System Draw + Charger Power In + Battery
+    // MARK: - Panel 4: Live System Draw + Charger Power In + Battery (Splits 50/50 with Animated Agent Mascot when Active!)
     private func drawPowerPanel(ctx: CGContext, rect: NSRect) {
-        let padX: CGFloat = 7
-
         let sysWatts = metrics.powerWatts
         let inWatts = metrics.chargerInWatts
 
@@ -1483,6 +1586,35 @@ final class CockpitView: NSView {
         } else {
             battColor = NSColor(calibratedWhite: 0.86, alpha: 1.0)
         }
+
+        // Split 50/50 ONLY when an agentic CLI harness (agy, claude, codex) is currently running!
+        if let harness = agentState.activeHarness {
+            let splitX = floor(rect.minX + rect.width * 0.50)
+            let leftRect = NSRect(x: rect.minX, y: rect.minY, width: splitX - rect.minX, height: rect.height)
+            let mascotRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
+
+            // Left Half: Compact Battery & Live Draw
+            let padX: CGFloat = 5.5
+            let sysStr = sysWatts >= 100 ? String(format: "%.0fW", sysWatts) : String(format: "%.1fW", sysWatts)
+            drawText(sysStr, at: NSPoint(x: leftRect.minX + padX, y: 16.0), size: 9.2, weight: .bold, color: sysColor, mono: true)
+            let battStr = (metrics.isPluggedIn ? "⚡" : "") + "\(metrics.batteryPercent)%"
+            drawTextRight(battStr, rightX: leftRect.maxX - padX, y: 16.0, size: 9.0, weight: .bold, color: battColor, mono: true)
+
+            let barW = max(24, leftRect.width - padX * 2)
+            let battFrac = CGFloat(metrics.batteryPercent) / 100.0
+            drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 5.5, width: barW, height: 6.0), fraction: battFrac, fillColor: battColor)
+
+            // Crisp hairline split divider
+            drawDivider(ctx: ctx, x: splitX, height: rect.height)
+
+            // Right Half: Colourful Animated Mascot Stage for Most Recently Active Harness
+            let actState = agentState.activeStats?.activityState ?? .idle
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            AgentMascotRenderer.drawMascot(ctx: ctx, in: mascotRect, harness: harness, state: actState, time: now)
+            return
+        }
+
+        let padX: CGFloat = 7
 
         // Row 1: System Draw (SYS 14.4W) + Battery %
         drawText("SYS", at: NSPoint(x: rect.minX + padX, y: 17), size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
@@ -1660,7 +1792,8 @@ final class CockpitView: NSView {
     // MARK: - Full-Width Expanded Live Telemetry Inspectors (1004x30pt)
     private func drawInspectorHUD(ctx: CGContext, kind: InspectorKind) {
         let h = bounds.height
-        let badgeW: CGFloat = 56
+        let isAgent = (kind == .agent)
+        let badgeW: CGFloat = isAgent ? 82 : 56
         let badgeRect = CGRect(x: 6, y: 4, width: badgeW, height: h - 8)
         let closeW: CGFloat = 28
         let closeRect = NSRect(x: bounds.width - 6 - closeW, y: 3, width: closeW, height: h - 6)
@@ -1688,6 +1821,10 @@ final class CockpitView: NSView {
         case .network:
             title = "NET"
             accent = NSColor(calibratedRed: 0.65, green: 0.55, blue: 0.98, alpha: 1.0)
+        case .agent:
+            let hKind = agentState.activeHarness ?? .agy
+            title = hKind.displayName
+            accent = hKind.accentColor
         }
 
         // Left Accent Pill Badge
@@ -1701,7 +1838,20 @@ final class CockpitView: NSView {
         ctx.addPath(badgePath)
         ctx.strokePath()
         ctx.restoreGState()
-        drawTextCentered(title, centerX: badgeRect.midX, y: 9.0, size: 9.5, weight: .bold, color: accent)
+
+        if isAgent, let harness = agentState.activeHarness {
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            AgentMascotRenderer.drawMiniIcon(ctx: ctx, center: CGPoint(x: badgeRect.minX + 14.5, y: badgeRect.midY), harness: harness, time: now)
+            let multiCount = agentState.runningHarnesses.count
+            if multiCount > 1, let idx = agentState.runningHarnesses.firstIndex(of: harness) {
+                drawText(title, at: NSPoint(x: badgeRect.minX + 26, y: 12.0), size: 8.8, weight: .bold, color: accent)
+                drawText("\(idx + 1)/\(multiCount) ↻", at: NSPoint(x: badgeRect.minX + 26, y: 4.5), size: 7.0, weight: .semibold, color: NSColor(calibratedWhite: 0.65, alpha: 1.0), mono: true)
+            } else {
+                drawText(title, at: NSPoint(x: badgeRect.minX + 27, y: 9.0), size: 9.5, weight: .bold, color: accent)
+            }
+        } else {
+            drawTextCentered(title, centerX: badgeRect.midX, y: 9.0, size: 9.5, weight: .bold, color: accent)
+        }
 
         // Right Compact Close Button
         drawMediaButton(ctx: ctx, rect: closeRect, symbol: "xmark", pressed: false, accent: nil)
@@ -1717,6 +1867,8 @@ final class CockpitView: NSView {
             drawPowerInspector(ctx: ctx, rect: contentRect, accent: accent)
         case .network:
             drawNetworkInspector(ctx: ctx, rect: contentRect, accent: accent)
+        case .agent:
+            drawAgentInspector(ctx: ctx, rect: contentRect, accent: accent)
         }
     }
 
@@ -2305,6 +2457,117 @@ final class CockpitView: NSView {
         let anyTunnel = metrics.tailscaleActive || metrics.vpnActive || metrics.proxyActive
         let statusTxt = anyTunnel ? "TUNNEL ACTIVE" : "DIRECT LINK"
         drawTextCentered(statusTxt, centerX: z4.midX, y: 3.0, size: 7.5, weight: .semibold, color: anyTunnel ? NSColor(calibratedRed: 0.20, green: 0.86, blue: 0.56, alpha: 0.9) : NSColor(calibratedWhite: 0.46, alpha: 1.0), mono: true)
+    }
+
+    // MARK: - 6. AI Coding Harness Expanded Inspector (Model · Context Window · Quotas · Cache % · Model Usage)
+    private func drawAgentInspector(ctx: CGContext, rect: NSRect, accent: NSColor) {
+        guard let harness = agentState.activeHarness else {
+            drawTextCentered("No active coding agent session detected", centerX: rect.midX, y: 10.0, size: 10.0, weight: .medium, color: NSColor(calibratedWhite: 0.55, alpha: 1.0))
+            return
+        }
+        let stats = agentState.statsByHarness[harness] ?? AgentSessionStats(harness: harness)
+
+        let w = rect.width
+        let x0 = rect.minX
+        let green = NSColor(calibratedRed: 0.20, green: 0.86, blue: 0.56, alpha: 1.0)
+        let amber = NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: 1.0)
+        let red   = NSColor(calibratedRed: 1.00, green: 0.36, blue: 0.34, alpha: 1.0)
+        let cyan  = NSColor(calibratedRed: 0.26, green: 0.82, blue: 0.99, alpha: 1.0)
+
+        let z1W = floor(w * 0.205) // Active Model + Plan Tier + Activity State
+        let z2W = floor(w * 0.220) // Context Window % + Fill Bar
+        let z3W = floor(w * 0.275) // Live Quota / Rate Limits Remaining
+        let z4W = w - z1W - z2W - z3W // Cache % + Session Tokens + Top 24h Models
+
+        // Zone 1: Active Model, Plan Tier & Live State
+        let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
+        let modelDisplay = truncateText(stats.modelName.isEmpty ? harness.displayName : stats.modelName, maxWidth: z1.width, size: 10.0, weight: .bold)
+        drawText(modelDisplay, at: NSPoint(x: z1.minX, y: 16.0), size: 10.0, weight: .bold, color: .white)
+
+        let (stateLabel, stateColor): (String, NSColor) = {
+            switch stats.activityState {
+            case .working: return ("● WORKING", green)
+            case .waiting: return ("✦ WAITING", amber)
+            case .idle:    return ("● ACTIVE", NSColor(calibratedWhite: 0.58, alpha: 1.0))
+            }
+        }()
+        drawText(stateLabel, at: NSPoint(x: z1.minX, y: 4.0), size: 8.2, weight: .bold, color: stateColor, mono: true)
+        drawTextRight(stats.planBadge, rightX: z1.maxX, y: 4.0, size: 8.0, weight: .semibold, color: accent.withAlphaComponent(0.90), mono: true)
+        drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
+
+        // Zone 2: Context Window Usage Bar
+        let z2 = NSRect(x: x0 + z1W + 5, y: 0, width: z2W - 11, height: rect.height)
+        let ctxPct = stats.contextUsedPct
+        let ctxColor = ctxPct >= 85 ? red : (ctxPct >= 60 ? amber : green)
+        drawText("CTX", at: NSPoint(x: z2.minX, y: 17.0), size: 8.0, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0), mono: true)
+        drawText("\(ctxPct)%", at: NSPoint(x: z2.minX + 24, y: 16.0), size: 10.5, weight: .bold, color: ctxColor, mono: true)
+        let ctxDetail: String
+        if stats.contextWindowSize > 0 {
+            ctxDetail = "\(AgentHarnessMonitor.formatTokens(stats.contextUsedTokens))/\(AgentHarnessMonitor.formatTokens(stats.contextWindowSize))"
+        } else {
+            ctxDetail = "--"
+        }
+        drawTextRight(ctxDetail, rightX: z2.maxX, y: 16.5, size: 8.4, weight: .medium, color: NSColor(calibratedWhite: 0.72, alpha: 1.0), mono: true)
+        drawRoundedBar(ctx: ctx, rect: CGRect(x: z2.minX, y: 5.5, width: z2.width, height: 6.5), fraction: CGFloat(ctxPct) / 100.0, fillColor: ctxColor)
+        drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
+
+        // Zone 3: Remaining Rate-Limit Quotas (2 crisp aligned rows, high % = green, low % = red)
+        let z3 = NSRect(x: x0 + z1W + z2W + 5, y: 0, width: z3W - 11, height: rect.height)
+        if !stats.quotas.isEmpty {
+            let rows = Array(stats.quotas.prefix(2))
+            let rowYs: [CGFloat] = rows.count == 1 ? [10.0] : [16.5, 4.0]
+            let rightFont = Self.cachedFont(size: 8.2, weight: .bold, mono: true)
+            let rightStrings = rows.map { $0.resetText.isEmpty ? "\($0.remainingPct)%" : "\($0.remainingPct)% \($0.resetText)" }
+            let maxRightW = rightStrings.map { ($0 as NSString).size(withAttributes: [.font: rightFont]).width }.max() ?? 42
+            let barX = z3.minX + 34
+            let barW = max(28, z3.maxX - barX - maxRightW - 6)
+            for (idx, q) in rows.enumerated() {
+                let y = rowYs[idx]
+                let qColor = q.remainingPct < 15 ? red : (q.remainingPct < 40 ? amber : green)
+                drawText(q.label, at: NSPoint(x: z3.minX, y: y + 0.5), size: 8.2, weight: .bold, color: NSColor(calibratedWhite: 0.72, alpha: 1.0), mono: true)
+                drawRoundedBar(ctx: ctx, rect: CGRect(x: barX, y: y + 2.5, width: barW, height: 5.0), fraction: CGFloat(q.remainingPct) / 100.0, fillColor: qColor)
+                drawTextRight(rightStrings[idx], rightX: z3.maxX, y: y, size: 8.2, weight: .bold, color: qColor, mono: true)
+            }
+        } else {
+            drawText("QUOTA", at: NSPoint(x: z3.minX, y: 16.5), size: 8.2, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0), mono: true)
+            drawTextRight("24h \(AgentHarnessMonitor.formatTokens(stats.dayTotalTokens))", rightX: z3.maxX, y: 16.0, size: 9.2, weight: .bold, color: accent, mono: true)
+            drawText("Awaiting statusLine quota sync", at: NSPoint(x: z3.minX, y: 4.5), size: 7.8, weight: .medium, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
+        }
+        drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
+
+        // Zone 4: Cache %, Session Usage & Top 24h Model Breakdown
+        let z4 = NSRect(x: x0 + z1W + z2W + z3W + 5, y: 0, width: max(120, z4W - 5), height: rect.height)
+        let hasModels = !stats.topModels.isEmpty
+        let leftW: CGFloat = hasModels ? floor(z4.width * 0.52) : z4.width
+        let leftR = NSRect(x: z4.minX, y: 0, width: leftW - (hasModels ? 5 : 0), height: rect.height)
+
+        // Cache % + Turns / Cost
+        let cacheColor = stats.cacheHitPct >= 70 ? cyan : (stats.cacheHitPct >= 40 ? accent : NSColor(calibratedWhite: 0.72, alpha: 1.0))
+        drawText("CACHE \(stats.cacheHitPct)%", at: NSPoint(x: leftR.minX, y: 16.0), size: 9.0, weight: .bold, color: cacheColor, mono: true)
+        let metaRight: String
+        if let cost = stats.sessionCostUSD, cost > 0 {
+            metaRight = String(format: "$%.2f", cost)
+        } else {
+            metaRight = "\(stats.sessionTurns)t"
+        }
+        drawTextRight(metaRight, rightX: leftR.maxX, y: 16.5, size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.76, alpha: 1.0), mono: true)
+
+        let ioText = "IN \(AgentHarnessMonitor.formatTokens(stats.sessionInputTokens)) · OUT \(AgentHarnessMonitor.formatTokens(stats.sessionOutputTokens))"
+        drawText(truncateText(ioText, maxWidth: leftR.width, size: 8.0, weight: .medium), at: NSPoint(x: leftR.minX, y: 4.0), size: 8.0, weight: .medium, color: NSColor(calibratedWhite: 0.66, alpha: 1.0), mono: true)
+
+        if hasModels {
+            drawDivider(ctx: ctx, x: z4.minX + leftW - 1, height: rect.height)
+            let rightR = NSRect(x: z4.minX + leftW + 4, y: 0, width: max(50, z4.maxX - (z4.minX + leftW + 4)), height: rect.height)
+            let ys: [CGFloat] = [20.0, 10.5, 1.0]
+            let maxNameW = max(36, rightR.width - 36)
+            for (i, row) in stats.topModels.prefix(3).enumerated() {
+                let y = ys[i]
+                let nCol = NSColor(calibratedWhite: i == 0 ? 0.90 : 0.66, alpha: 1.0)
+                let vCol = i == 0 ? accent : accent.withAlphaComponent(0.75)
+                drawText(truncateText(row.model, maxWidth: maxNameW, size: 7.8, weight: i == 0 ? .semibold : .medium), at: NSPoint(x: rightR.minX, y: y), size: 7.8, weight: i == 0 ? .semibold : .medium, color: nCol)
+                drawTextRight(AgentHarnessMonitor.formatTokens(row.tokens), rightX: rightR.maxX, y: y, size: 7.8, weight: .bold, color: vCol, mono: true)
+            }
+        }
     }
 
     private func formatBytesCompact(_ bytes: UInt64) -> String {
@@ -3030,5 +3293,150 @@ final class CockpitView: NSView {
         saveFramed("inspector-power.png")
         view.activeHUD = .inspector(.network)
         saveFramed("inspector-network.png")
+
+        // 7. Split Battery + Animated Mascot Cockpit (Claude, AGY, Codex) + Expanded Agent Inspector
+        let sampleAgyStats = AgentSessionStats(
+            harness: .agy,
+            activityState: .working,
+            modelName: "Gemini 4 Neon",
+            planBadge: "AI PRO",
+            contextUsedTokens: 290_000,
+            contextWindowSize: 1_048_576,
+            contextUsedPct: 28,
+            cacheHitPct: 88,
+            sessionInputTokens: 290_000,
+            sessionOutputTokens: 433_000,
+            sessionTurns: 24,
+            sessionCostUSD: nil,
+            dayTotalTokens: 1_820_000,
+            quotas: [
+                AgentQuotaBar(label: "Gem5", remainingPct: 43, resetText: "1h27"),
+                AgentQuotaBar(label: "GemW", remainingPct: 66, resetText: "5d22h")
+            ],
+            topModels: [
+                AgentModelUsage(model: "G4 Neon", tokens: 1_240_000),
+                AgentModelUsage(model: "G4 Hydro", tokens: 420_000),
+                AgentModelUsage(model: "G4 Flash", tokens: 160_000)
+            ],
+            lastActivityTime: Date().timeIntervalSince1970
+        )
+        let sampleClaudeStats = AgentSessionStats(
+            harness: .claude,
+            activityState: .working,
+            modelName: "Claude Opus 4.5",
+            planBadge: "MAX",
+            contextUsedTokens: 142_000,
+            contextWindowSize: 200_000,
+            contextUsedPct: 71,
+            cacheHitPct: 91,
+            sessionInputTokens: 820_000,
+            sessionOutputTokens: 94_000,
+            sessionTurns: 19,
+            sessionCostUSD: 1.84,
+            dayTotalTokens: 2_100_000,
+            quotas: [
+                AgentQuotaBar(label: "5h", remainingPct: 74, resetText: "2h18"),
+                AgentQuotaBar(label: "7d", remainingPct: 86, resetText: "4d11h")
+            ],
+            topModels: [
+                AgentModelUsage(model: "Opus 4.5", tokens: 1_620_000),
+                AgentModelUsage(model: "Sonnet 4.5", tokens: 480_000)
+            ],
+            lastActivityTime: Date().timeIntervalSince1970
+        )
+        let sampleCodexStats = AgentSessionStats(
+            harness: .codex,
+            activityState: .working,
+            modelName: "gpt-6-luna",
+            planBadge: "PLUS",
+            contextUsedTokens: 96_000,
+            contextWindowSize: 258_400,
+            contextUsedPct: 37,
+            cacheHitPct: 82,
+            sessionInputTokens: 540_000,
+            sessionOutputTokens: 61_000,
+            sessionTurns: 14,
+            sessionCostUSD: nil,
+            dayTotalTokens: 601_000,
+            quotas: [
+                AgentQuotaBar(label: "5h", remainingPct: 81, resetText: "3h05"),
+                AgentQuotaBar(label: "7d", remainingPct: 68, resetText: "3d19h")
+            ],
+            topModels: [
+                AgentModelUsage(model: "gpt-6-luna", tokens: 601_000)
+            ],
+            lastActivityTime: Date().timeIntervalSince1970
+        )
+
+        var agSt = AgentHarnessState(
+            activeHarness: .claude,
+            runningHarnesses: [.claude, .agy, .codex],
+            statsByHarness: [.agy: sampleAgyStats, .claude: sampleClaudeStats, .codex: sampleCodexStats]
+        )
+        view.isAudioPlaying = true
+        view.activeHUD = .none
+        view.agentState = agSt
+        view.previewTimeOverride = 4.65 // Clawd jumping with sparkles!
+        saveFramed("cockpit-mascot-claude.png")
+
+        agSt.activeHarness = .agy
+        view.agentState = agSt
+        view.previewTimeOverride = 5.20 // Aero orbiting colorful planets!
+        saveFramed("cockpit-mascot-agy.png")
+
+        agSt.activeHarness = .codex
+        view.agentState = agSt
+        view.previewTimeOverride = 5.10 // Codi hacking matrix rain!
+        saveFramed("cockpit-mascot-codex.png")
+
+        agSt.activeHarness = .agy
+        view.agentState = agSt
+        view.activeHUD = .inspector(.agent)
+        saveFramed("inspector-agent-agy.png")
+
+        agSt.activeHarness = .claude
+        view.agentState = agSt
+        saveFramed("inspector-agent-claude.png")
+
+        // Render a 3x6 mascot animation storyboard sheet (2x Retina zoomed for visual inspection!)
+        let cellW: CGFloat = 82
+        let cellH: CGFloat = 30
+        let cols = 6
+        let rows = 3
+        let pad: CGFloat = 8
+        let sheetW = CGFloat(cols) * (cellW + pad) + pad
+        let sheetH = CGFloat(rows) * (cellH + pad) + pad
+        let scale: CGFloat = 3.0
+        let cs = CGColorSpaceCreateDeviceRGB()
+        if let sctx = CGContext(
+            data: nil,
+            width: Int(sheetW * scale),
+            height: Int(sheetH * scale),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            sctx.scaleBy(x: scale, y: scale)
+            sctx.setFillColor(NSColor(calibratedWhite: 0.06, alpha: 1.0).cgColor)
+            sctx.fill(CGRect(x: 0, y: 0, width: sheetW, height: sheetH))
+            let harnesses: [AgentHarness] = [.claude, .agy, .codex]
+            let times: [CFAbsoluteTime] = [1.2, 4.65, 8.8, 12.9, 16.5, 20.4]
+            for (r, h) in harnesses.enumerated() {
+                for (c, tm) in times.enumerated() {
+                    let rx = pad + CGFloat(c) * (cellW + pad)
+                    let ry = sheetH - pad - CGFloat(r + 1) * cellH - CGFloat(r) * pad
+                    let cell = CGRect(x: rx, y: ry, width: cellW, height: cellH)
+                    sctx.setFillColor(NSColor.black.cgColor)
+                    sctx.fill(cell)
+                    AgentMascotRenderer.drawMascot(ctx: sctx, in: cell, harness: h, state: .working, time: tm)
+                }
+            }
+            if let cg = sctx.makeImage(),
+               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) {
+                try? png.write(to: URL(fileURLWithPath: outDir + "/mascot-storyboard.png"))
+            }
+        }
+        view.previewTimeOverride = nil
     }
 }

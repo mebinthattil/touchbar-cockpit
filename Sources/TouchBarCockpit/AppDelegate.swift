@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let powerSampler = PowerSampler()
     private let networkSampler = NetworkSampler()
     private let audioSpectrumTap = AudioSpectrumTap()
+    private let agentMonitor = AgentHarnessMonitor()
     private let remoteAlertServer = RemoteAlertSocketServer()
 
     private var metrics = SystemMetrics()
@@ -44,6 +45,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         audioSpectrumTap.onUpdate = { [weak self] bands, isActive in
             self?.touchBarController.updateWaveform(bands: bands, isActive: isActive)
         }
+        agentMonitor.onUpdate = { [weak self] state in
+            self?.touchBarController.updateAgentState(state)
+        }
         MediaController.shared.onStateUpdated = { [weak self] state in
             self?.touchBarController.cockpitView.applyExternalMediaState(state)
             if state.isPlaying {
@@ -56,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Initial sample + present Touch Bar
         sampleMetrics(includeSlowSensors: true)
+        agentMonitor.poll(forceStats: true, inspectorOpen: false)
         touchBarController.present()
 
         startTelemetryTimer()
@@ -184,8 +189,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         metrics.timestamp = Date()
 
         touchBarController.update(metrics: metrics)
-        if !isPaused && !isScreenAsleep && (tickCount % 2 == 0 || audioSpectrumTap.isAudioActive) {
-            audioSpectrumTap.checkOutputActivity()
+        if !isPaused && !isScreenAsleep {
+            if tickCount % 2 == 0 || audioSpectrumTap.isAudioActive {
+                audioSpectrumTap.checkOutputActivity()
+            }
+            if tickCount % 2 == 0 {
+                agentMonitor.poll(forceStats: false, inspectorOpen: touchBarController.cockpitView.isAgentInspectorOpen)
+            }
         }
     }
 
@@ -275,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func handleAgentReadyNotification(_ notification: Notification) {
         guard !isPaused, !isScreenAsleep else { return }
         let agent = (notification.object as? String) ?? "Agent"
+        agentMonitor.markHookEvent(agentName: agent, waiting: true)
         DispatchQueue.main.async { [weak self] in
             self?.touchBarController.triggerAgentFlash(agent: agent)
         }
@@ -304,6 +315,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         touchBarController.cockpitView.onFocusTerminal = {
             Self.focusRunningTerminal()
+        }
+        touchBarController.cockpitView.onRefreshAgentStats = { [weak self] in
+            self?.agentMonitor.poll(forceStats: true, inspectorOpen: true)
+        }
+        touchBarController.cockpitView.onCycleAgentHarness = { [weak self] in
+            self?.agentMonitor.cycleActiveHarness()
         }
     }
 
@@ -353,6 +370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         if Self.isTerminalApp(app) {
             touchBarController.clearWaitingAgent()
+            agentMonitor.clearWaiting()
         }
     }
 
@@ -367,6 +385,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         telemetryTimer?.invalidate()
         telemetryTimer = nil
         audioSpectrumTap.stop()
+        touchBarController.setMascotAnimationAllowed(false)
     }
 
     @objc private func handleSystemWake() {
@@ -375,6 +394,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             startTelemetryTimer()
         }
         guard !isPaused else { return }
+        touchBarController.setMascotAnimationAllowed(true)
+        agentMonitor.poll(forceStats: true, inspectorOpen: touchBarController.cockpitView.isAgentInspectorOpen)
         // Re-present slightly after wake so TouchBarServer is ready
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.touchBarController.reattach()
@@ -550,11 +571,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             telemetryTimer?.invalidate()
             telemetryTimer = nil
             audioSpectrumTap.stop()
+            touchBarController.setMascotAnimationAllowed(false)
             touchBarController.dismiss()
             pauseMenuItem.title = "Resume Cockpit"
         } else {
             touchBarController.present()
+            touchBarController.setMascotAnimationAllowed(true)
             sampleMetrics(includeSlowSensors: true)
+            agentMonitor.poll(forceStats: true, inspectorOpen: false)
             startTelemetryTimer()
             audioSpectrumTap.checkOutputActivity()
             pauseMenuItem.title = "Pause (Restore Native Bar)"

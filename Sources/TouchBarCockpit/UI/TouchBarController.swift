@@ -45,6 +45,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         cockpitView.updateWaveform(bands: bands, isActive: isActive)
     }
 
+    func updateAgentState(_ state: AgentHarnessState) {
+        cockpitView.updateAgentState(state)
+    }
+
+    func setMascotAnimationAllowed(_ allowed: Bool) {
+        cockpitView.setMascotAnimationAllowed(allowed)
+    }
+
     func triggerAgentFlash(agent: String) {
         cockpitView.triggerAgentFlash(agent: agent)
     }
