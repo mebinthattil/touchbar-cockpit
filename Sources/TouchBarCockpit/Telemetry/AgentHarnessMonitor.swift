@@ -265,11 +265,11 @@ final class AgentHarnessMonitor {
         state.statsByHarness[harness] = stats
     }
 
-    // MARK: - Process Detection (matches ghostty-customization/usage.rs)
+    // MARK: - Process Detection (strictly interactive terminal sessions; ignores background daemons)
     private func detectRunningHarnesses() -> Set<AgentHarness> {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-eo", "args="]
+        proc.arguments = ["-eo", "tty=,args="]
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
@@ -282,8 +282,13 @@ final class AgentHarnessMonitor {
             guard let text = String(data: data, encoding: .utf8) else { return found }
             for rawLine in text.split(separator: "\n") {
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
-                if line.isEmpty { continue }
-                if let h = matchHarnessArgs(line) {
+                guard !line.isEmpty,
+                      let splitIdx = line.firstIndex(where: { $0.isWhitespace }) else { continue }
+                let tty = String(line[..<splitIdx])
+                // Require an interactive terminal PTY (filters out detached background daemons like `codex app-server-daemon` with tty "??")
+                guard tty != "??", tty != "-", tty.hasPrefix("tty") else { continue }
+                let args = line[splitIdx...].trimmingCharacters(in: .whitespaces)
+                if let h = matchHarnessArgs(args) {
                     found.insert(h)
                 }
             }
@@ -295,10 +300,13 @@ final class AgentHarnessMonitor {
 
     private func matchHarnessArgs(_ args: String) -> AgentHarness? {
         let lc = args.lowercased()
-        // Ignore our own helpers, hooks, and transient app-server rate-limit queries
+        // Ignore helper scripts, hooks, background daemons, and MCP/app servers
         if lc.contains("gw-panel") || lc.contains("gw-usage") || lc.contains("gw-status-hook")
             || lc.contains("notify-agent-ready") || lc.contains("codex-notify-wrapper")
-            || lc.contains("touchbarcockpit") || lc.contains("app-server --listen stdio://") {
+            || lc.contains("touchbarcockpit")
+            || lc.contains("app-server") || lc.contains("--managed-daemon") || lc.contains("pid-update-loop")
+            || lc.contains("mcp-server") || lc.contains("mcp serve") || lc.contains("language_server")
+            || lc.contains("cua_node") || lc.contains("computer-use") || lc.contains("browser-service") {
             return nil
         }
 
@@ -315,10 +323,6 @@ final class AgentHarnessMonitor {
             return .claude
         }
         if base == "codex" || lc.contains("@openai/codex") || lc.contains("/codex-cli/") {
-            // Skip Codex Desktop / helper Node MCP servers
-            if lc.contains("cua_node") || lc.contains("computer-use") || lc.contains("browser-service") {
-                return nil
-            }
             return .codex
         }
         return nil

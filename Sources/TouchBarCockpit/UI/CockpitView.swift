@@ -205,10 +205,10 @@ final class CockpitView: NSView {
         switch activeHUD {
         case .none:
             if prevHarness != state.activeHarness {
-                // Split or unsplit the Power/Battery panel cleanly
-                setNeedsDisplay(panelRects(for: bounds).power)
-            } else if state.activeHarness != nil {
-                setNeedsDisplay(mascotSlotRect(in: panelRects(for: bounds).power))
+                // Split or unsplit the Thermal panel cleanly
+                setNeedsDisplay(panelRects(for: bounds).thermal)
+            } else if state.activeHarness != nil && waitingAgentName == nil {
+                setNeedsDisplay(mascotSlotRect(in: panelRects(for: bounds).thermal))
             }
         case .inspector(.agent):
             if state.activeHarness == nil {
@@ -226,9 +226,9 @@ final class CockpitView: NSView {
         configureMascotTimer()
     }
 
-    private func mascotSlotRect(in powerRect: NSRect) -> NSRect {
-        let splitX = floor(powerRect.minX + powerRect.width * 0.50)
-        return NSRect(x: splitX + 1, y: powerRect.minY, width: max(20, powerRect.maxX - splitX - 1), height: powerRect.height)
+    private func mascotSlotRect(in thermalRect: NSRect) -> NSRect {
+        let splitX = floor(thermalRect.minX + thermalRect.width * 0.50)
+        return NSRect(x: splitX + 1, y: thermalRect.minY, width: max(20, thermalRect.maxX - splitX - 1), height: thermalRect.height)
     }
 
     /// Runs a lightweight ~15 FPS partial-rect redraw ONLY while Claude Code (Clawd mascot) is active & visible.
@@ -257,7 +257,9 @@ final class CockpitView: NSView {
             guard let self = self, self.agentState.activeHarness != nil else { return }
             switch self.activeHUD {
             case .none:
-                self.setNeedsDisplay(self.mascotSlotRect(in: self.panelRects(for: self.bounds).power))
+                if self.waitingAgentName == nil {
+                    self.setNeedsDisplay(self.mascotSlotRect(in: self.panelRects(for: self.bounds).thermal))
+                }
             case .inspector(.agent):
                 self.setNeedsDisplay(NSRect(x: 0, y: 0, width: 92, height: self.bounds.height))
             default:
@@ -1249,15 +1251,15 @@ final class CockpitView: NSView {
                 onFocusTerminal?()
                 return
             }
-            openInspector(.thermal)
-        } else if rects.power.contains(point) {
             if agentState.activeHarness != nil {
-                let splitX = floor(rects.power.minX + rects.power.width * 0.50)
+                let splitX = floor(rects.thermal.minX + rects.thermal.width * 0.50)
                 if point.x >= splitX {
                     openInspector(.agent)
                     return
                 }
             }
+            openInspector(.thermal)
+        } else if rects.power.contains(point) {
             openInspector(.power)
         } else if rects.network.contains(point) {
             openInspector(.network)
@@ -1485,7 +1487,7 @@ final class CockpitView: NSView {
         ctx.restoreGState()
     }
 
-    // MARK: - Panel 3: M2 Thermal & Fan RPM (or Persistent Amber "Agent Waiting" Banner)
+    // MARK: - Panel 3: M2 Thermal & Fan RPM (Splits 50/50 with Active Harness Logo/Mascot, or Amber Waiting Banner)
     private func drawThermalPanel(ctx: CGContext, rect: NSRect) {
         if let agent = waitingAgentName {
             let pillRect = rect.insetBy(dx: 4, dy: 2.5)
@@ -1507,56 +1509,78 @@ final class CockpitView: NSView {
             return
         }
 
+        let temp = metrics.socTempC
+        let tempColor = tempColor(for: temp)
+        let tempStr = temp > 0 ? String(format: "%.0f°C", temp) : "--°C"
+        let tempFrac = temp > 0 ? CGFloat(min(1.0, max(0.0, (temp - 30.0) / 70.0))) : 0
+        let fanFrac = (metrics.fanAvailable && metrics.fanMaxRPM > 0) ? CGFloat(min(1.0, max(0.0, metrics.fanRPM / metrics.fanMaxRPM))) : 0
+
+        let fanColor: NSColor
+        if !metrics.fanAvailable {
+            fanColor = NSColor(calibratedWhite: 0.40, alpha: 1.0)
+        } else if metrics.fanRPM < 100 {
+            fanColor = NSColor(calibratedWhite: 0.45, alpha: 1.0)
+        } else if metrics.fanRPM > 4000 {
+            fanColor = NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.24, alpha: 1.0)
+        } else {
+            fanColor = NSColor(calibratedWhite: 0.80, alpha: 1.0)
+        }
+
+        // Split 50/50 ONLY when an interactive agentic CLI harness (agy, claude, codex) is active!
+        if let harness = agentState.activeHarness {
+            let splitX = floor(rect.minX + rect.width * 0.50)
+            let leftRect = NSRect(x: rect.minX, y: rect.minY, width: splitX - rect.minX, height: rect.height)
+            let mascotRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
+
+            // Left Half: Compact M2 Temp + Fan RPM + Dual Micro-Bars
+            let padX: CGFloat = 6.0
+            let innerW = max(24, leftRect.width - padX * 2)
+            drawText(tempStr, at: NSPoint(x: leftRect.minX + padX, y: 16.0), size: 10.5, weight: .bold, color: tempColor, mono: true)
+
+            let compactFan: String
+            if !metrics.fanAvailable {
+                compactFan = "--"
+            } else if metrics.fanRPM < 100 {
+                compactFan = "0rpm"
+            } else {
+                compactFan = String(format: "%.1fk", metrics.fanRPM / 1000.0)
+            }
+            drawTextRight(compactFan, rightX: leftRect.maxX - padX, y: 16.5, size: 8.5, weight: .medium, color: fanColor, mono: true)
+
+            drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
+            drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
+
+            drawDivider(ctx: ctx, x: splitX, height: rect.height)
+
+            // Right Half: Official Static Logo (AGY / Codex) or Animated Clawd Mascot (Claude Code)
+            let actState = agentState.activeStats?.activityState ?? .idle
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            AgentMascotRenderer.drawMascot(ctx: ctx, in: mascotRect, harness: harness, state: actState, time: now)
+            return
+        }
+
         let padX: CGFloat = 7
         let innerW = rect.width - padX * 2
 
-        let temp = metrics.socTempC
-        let tempColor: NSColor
-        if temp < 0 {
-            tempColor = NSColor(calibratedWhite: 0.55, alpha: 1.0)
-        } else if temp >= 80 {
-            tempColor = NSColor(calibratedRed: 1.0, green: 0.32, blue: 0.32, alpha: 1.0)
-        } else if temp >= 62 {
-            tempColor = NSColor(calibratedRed: 0.99, green: 0.66, blue: 0.22, alpha: 1.0)
-        } else if temp >= 48 {
-            tempColor = NSColor(calibratedRed: 0.26, green: 0.85, blue: 0.62, alpha: 1.0)
-        } else {
-            tempColor = NSColor(calibratedRed: 0.36, green: 0.78, blue: 0.99, alpha: 1.0)
-        }
-
         drawText("M2", at: NSPoint(x: rect.minX + padX, y: 17), size: 9, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        let tempStr = temp > 0 ? String(format: "%.0f°C", temp) : "--°C"
         drawText(tempStr, at: NSPoint(x: rect.minX + padX + 20, y: 16), size: 11, weight: .bold, color: tempColor, mono: true)
 
-        // Fan RPM right aligned
         let fanStr: String
-        let fanColor: NSColor
         if metrics.fanAvailable {
-            if metrics.fanRPM < 100 {
-                fanStr = "0 rpm"
-                fanColor = NSColor(calibratedWhite: 0.45, alpha: 1.0)
-            } else {
-                fanStr = String(format: "%.0frpm", metrics.fanRPM)
-                fanColor = metrics.fanRPM > 4000
-                    ? NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.24, alpha: 1.0)
-                    : NSColor(calibratedWhite: 0.80, alpha: 1.0)
-            }
+            fanStr = metrics.fanRPM < 100 ? "0 rpm" : String(format: "%.0frpm", metrics.fanRPM)
         } else {
             fanStr = "FAN --"
-            fanColor = NSColor(calibratedWhite: 0.40, alpha: 1.0)
         }
         drawTextRight(fanStr, rightX: rect.maxX - padX, y: 16.5, size: 9.5, weight: .medium, color: fanColor, mono: true)
 
         // Dual micro-bars: Top = Temp (30..100C), Bottom = Fan RPM %
-        let tempFrac = temp > 0 ? CGFloat(min(1.0, max(0.0, (temp - 30.0) / 70.0))) : 0
         drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
-
-        let fanFrac = (metrics.fanAvailable && metrics.fanMaxRPM > 0) ? CGFloat(min(1.0, max(0.0, metrics.fanRPM / metrics.fanMaxRPM))) : 0
         drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
     }
 
-    // MARK: - Panel 4: Live System Draw + Charger Power In + Battery (Splits 50/50 with Animated Agent Mascot when Active!)
+    // MARK: - Panel 4: Live System Draw + Charger Power In + Battery (Always Full Width)
     private func drawPowerPanel(ctx: CGContext, rect: NSRect) {
+        let padX: CGFloat = 7
         let sysWatts = metrics.powerWatts
         let inWatts = metrics.chargerInWatts
 
@@ -1586,35 +1610,6 @@ final class CockpitView: NSView {
         } else {
             battColor = NSColor(calibratedWhite: 0.86, alpha: 1.0)
         }
-
-        // Split 50/50 ONLY when an agentic CLI harness (agy, claude, codex) is currently running!
-        if let harness = agentState.activeHarness {
-            let splitX = floor(rect.minX + rect.width * 0.50)
-            let leftRect = NSRect(x: rect.minX, y: rect.minY, width: splitX - rect.minX, height: rect.height)
-            let mascotRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
-
-            // Left Half: Compact Battery & Live Draw
-            let padX: CGFloat = 5.5
-            let sysStr = sysWatts >= 100 ? String(format: "%.0fW", sysWatts) : String(format: "%.1fW", sysWatts)
-            drawText(sysStr, at: NSPoint(x: leftRect.minX + padX, y: 16.0), size: 9.2, weight: .bold, color: sysColor, mono: true)
-            let battStr = (metrics.isPluggedIn ? "⚡" : "") + "\(metrics.batteryPercent)%"
-            drawTextRight(battStr, rightX: leftRect.maxX - padX, y: 16.0, size: 9.0, weight: .bold, color: battColor, mono: true)
-
-            let barW = max(24, leftRect.width - padX * 2)
-            let battFrac = CGFloat(metrics.batteryPercent) / 100.0
-            drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 5.5, width: barW, height: 6.0), fraction: battFrac, fillColor: battColor)
-
-            // Crisp hairline split divider
-            drawDivider(ctx: ctx, x: splitX, height: rect.height)
-
-            // Right Half: Colourful Animated Mascot Stage for Most Recently Active Harness
-            let actState = agentState.activeStats?.activityState ?? .idle
-            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
-            AgentMascotRenderer.drawMascot(ctx: ctx, in: mascotRect, harness: harness, state: actState, time: now)
-            return
-        }
-
-        let padX: CGFloat = 7
 
         // Row 1: System Draw (SYS 14.4W) + Battery %
         drawText("SYS", at: NSPoint(x: rect.minX + padX, y: 17), size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
