@@ -98,6 +98,7 @@ final class CockpitView: NSView {
         case twoFingerPending(startX: CGFloat, startTime: TimeInterval, startVolume: Float)
         case volumeSlide(SliderTrackState)
         case brightnessSlide(SliderTrackState)
+        case sliderDismissTap(startX: CGFloat, isVolume: Bool, initialValue: Float)
     }
 
     private var gestureMode: GestureMode = .idle
@@ -754,13 +755,19 @@ final class CockpitView: NSView {
         if count == 1 {
             let pt = active[0].location(in: self)
 
-            // If Volume or Brightness slider HUD is already open, 1 finger immediately grabs it for fine control!
+            // If Volume or Brightness slider HUD is already open:
+            // tapping the right-hand % label immediately dismisses back to home layout;
+            // touching anywhere else grabs the slider for 1-finger fine control!
             if case .volume(let displayedVol, _) = activeHUD {
                 hudDismissTimer?.invalidate()
                 let hadPendingSync = (sliderSyncWorkItem != nil || sliderEaseTimer != nil)
                 cancelSliderSyncAndEase()
                 let startVol = hadPendingSync ? displayedVol : AudioController.shared.getVolume()
-                gestureMode = .volumeSlide(makeSliderState(touches: active, initialValue: startVol, now: now))
+                if sliderDismissRect(for: bounds).contains(pt) {
+                    gestureMode = .sliderDismissTap(startX: pt.x, isVolume: true, initialValue: startVol)
+                } else {
+                    gestureMode = .volumeSlide(makeSliderState(touches: active, initialValue: startVol, now: now))
+                }
                 return
             }
             if case .brightness(let displayedBright) = activeHUD {
@@ -768,7 +775,11 @@ final class CockpitView: NSView {
                 let hadPendingSync = (sliderSyncWorkItem != nil || sliderEaseTimer != nil)
                 cancelSliderSyncAndEase()
                 let startBright = hadPendingSync ? displayedBright : BrightnessController.shared.getDisplayBrightness()
-                gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: startBright, now: now))
+                if sliderDismissRect(for: bounds).contains(pt) {
+                    gestureMode = .sliderDismissTap(startX: pt.x, isVolume: false, initialValue: startBright)
+                } else {
+                    gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: startBright, now: now))
+                }
                 return
             }
 
@@ -993,6 +1004,29 @@ final class CockpitView: NSView {
             }
             gestureMode = .brightnessSlide(st)
 
+        case .sliderDismissTap(let startX, let isVolume, let initialValue):
+            if count >= 3 {
+                cancelSliderSyncAndEase()
+                let b = BrightnessController.shared.getDisplayBrightness()
+                gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: b, now: now, settle: true))
+                hudDismissTimer?.invalidate()
+                mediaTickTimer?.invalidate()
+                mediaTickTimer = nil
+                mediaTickInterval = 0
+                activeHUD = .brightness(value: b)
+                needsDisplay = true
+            } else if count == 2 {
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            } else {
+                let dx = avgX - startX
+                if abs(dx) >= 6.0 {
+                    var st = makeSliderState(touches: active, initialValue: initialValue, now: now)
+                    applySliderDelta(dx, touchCount: count, isVolume: isVolume, state: &st)
+                    gestureMode = isVolume ? .volumeSlide(st) : .brightnessSlide(st)
+                }
+            }
+
         case .idle:
             break
         }
@@ -1088,6 +1122,9 @@ final class CockpitView: NSView {
             scheduleSliderHardwareSync(isVolume: false)
             scheduleHUDDismiss(after: 3.0)
 
+        case .sliderDismissTap:
+            dismissActiveHUD()
+
         case .idle:
             break
         }
@@ -1106,6 +1143,9 @@ final class CockpitView: NSView {
         }
         if case .brightnessSlide = gestureMode {
             scheduleSliderHardwareSync(isVolume: false)
+            scheduleHUDDismiss(after: 3.0)
+        }
+        if case .sliderDismissTap = gestureMode {
             scheduleHUDDismiss(after: 3.0)
         }
         gestureMode = .idle
@@ -1996,6 +2036,11 @@ final class CockpitView: NSView {
             ctx.fillEllipse(in: CGRect(x: rect.maxX - 9, y: rect.maxY - 8, width: 4, height: 4))
         }
         ctx.restoreGState()
+    }
+
+    private func sliderDismissRect(for rect: NSRect) -> NSRect {
+        let w: CGFloat = 82.0
+        return NSRect(x: rect.width - w, y: 0, width: w, height: rect.height)
     }
 
     // MARK: - Full-Width OLED Gesture HUD (Volume / Brightness)
