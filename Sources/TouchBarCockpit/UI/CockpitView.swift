@@ -37,6 +37,7 @@ final class CockpitView: NSView {
     // MARK: - Media Overlay State
     private var mediaState = NowPlayingState()
     private var mediaTickTimer: Timer?
+    private var mediaTickInterval: TimeInterval = 0
     private var mediaOverlayStartTime: CFAbsoluteTime = 0
     private var mediaMarqueeTickCount: Int = 0
     private var isMediaOverlayPinned: Bool = false
@@ -45,6 +46,33 @@ final class CockpitView: NSView {
     private var scrubPreviewFraction: CGFloat = 0
     private var jogNormalizedOffset: CGFloat = 0 // -1.0 ... +1.0 for universal jog scrubber
     private var jogAccumulatedSec: Int = 0
+
+    // Time-Synced Lyrics State (fetched lazily only while Media Overlay is open)
+    private struct CachedLyricWordGroup {
+        let syllables: [LyricWord]
+        let text: String
+        let startTime: Double
+        let endTime: Double
+        let x: CGFloat
+        let width: CGFloat
+        let syllableOffsets: [(startX: CGFloat, endX: CGFloat)]
+    }
+
+    private var currentLyricsKey: String = ""
+    private var currentLyrics: SyncedLyrics? = nil
+    private var activeLyricLineIndex: Int = -1
+    private var activeLyricLineChangedAt: CFAbsoluteTime = 0
+    private var previousLyricText: String? = nil
+    private var lyricTransitionStart: CFAbsoluteTime = 0
+    private var lyricTransitionTimer: Timer?
+    private static let lyricTransitionDuration: TimeInterval = 0.42
+    private var cachedWordLayoutKey: String = ""
+    private var cachedWordLayoutLineIndex: Int = -1
+    private var cachedWordGroups: [CachedLyricWordGroup] = []
+    private var cachedWordTotalWidth: CGFloat = 0
+    private var lyricCameraScrollX: CGFloat = 0
+    private var lyricCameraLineIndex: Int = -1
+    private var lyricCameraLastTime: CFAbsoluteTime = 0
 
     private enum MediaButton {
         case prev, playPause, next, skipBack, skipFwd, close
@@ -305,6 +333,11 @@ final class CockpitView: NSView {
         hudDismissTimer = nil
         mediaTickTimer?.invalidate()
         mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        previousLyricText = nil
+        lyricTransitionStart = 0
         flashAnimTimer?.invalidate()
         flashAnimTimer = nil
         cancelSliderSyncAndEase()
@@ -346,6 +379,12 @@ final class CockpitView: NSView {
 
         hudDismissTimer?.invalidate()
         mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        previousLyricText = nil
+        lyricTransitionStart = 0
         flashAnimTimer?.invalidate()
 
         let start = CFAbsoluteTimeGetCurrent()
@@ -393,6 +432,132 @@ final class CockpitView: NSView {
         }
     }
 
+    private var hasActiveSyncedLyrics: Bool {
+        guard mediaState.canSeek, mediaState.duration > 0,
+              let lyrics = currentLyrics, lyrics.hasUsableLines else {
+            return false
+        }
+        return true
+    }
+
+    private func currentPlaybackElapsed() -> Double {
+        if isScrubbingMedia && mediaState.duration > 0 {
+            return Double(scrubPreviewFraction) * mediaState.duration
+        }
+        return mediaState.interpolatedElapsed()
+    }
+
+    @discardableResult
+    private func syncActiveLyricIndex(elapsed: Double, animate: Bool = true) -> Bool {
+        let nextLine = currentLyrics?.activeLine(at: elapsed)
+        let nextIdx = nextLine?.index ?? -1
+        if nextIdx != activeLyricLineIndex {
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            let prevText: String?
+            if activeLyricLineIndex >= 0, let lines = currentLyrics?.lines, activeLyricLineIndex < lines.count {
+                let txt = lines[activeLyricLineIndex].text
+                prevText = txt.isEmpty ? nil : txt
+            } else {
+                prevText = nil
+            }
+            let canAnimate = animate && !isScrubbingMedia && (prevText != nil || (nextLine?.line.text.isEmpty == false))
+            activeLyricLineIndex = nextIdx
+            activeLyricLineChangedAt = now
+
+            if canAnimate {
+                previousLyricText = prevText
+                lyricTransitionStart = now
+                startLyricTransitionBurst()
+            } else {
+                stopLyricTransitionBurst()
+            }
+            return true
+        }
+        return false
+    }
+
+    private func startLyricTransitionBurst() {
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        guard case .media = activeHUD else { return }
+        // If mediaTickTimer is already driving smooth 60 FPS word-sync frames, avoid running a competing timer!
+        if mediaTickTimer != nil && mediaTickInterval <= (1.0 / 55.0) {
+            return
+        }
+        let start = lyricTransitionStart
+        let duration = Self.lyricTransitionDuration
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self, case .media = self.activeHUD else {
+                t.invalidate()
+                self?.lyricTransitionTimer = nil
+                return
+            }
+            let dt = CFAbsoluteTimeGetCurrent() - start
+            let r = self.mediaOverlayRects(for: self.bounds)
+            if r.lyrics.width > 0 {
+                self.setNeedsDisplay(r.lyrics)
+            }
+            if dt >= duration {
+                t.invalidate()
+                self.lyricTransitionTimer = nil
+                self.previousLyricText = nil
+            }
+        }
+        timer.tolerance = 0.002
+        RunLoop.main.add(timer, forMode: .common)
+        lyricTransitionTimer = timer
+    }
+
+    private func stopLyricTransitionBurst() {
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        previousLyricText = nil
+        lyricTransitionStart = 0
+    }
+
+    private func refreshLyricsForCurrentTrack() {
+        guard mediaState.canSeek, mediaState.duration > 0,
+              !mediaState.title.isEmpty, !mediaState.artist.isEmpty else {
+            if currentLyrics != nil || !currentLyricsKey.isEmpty {
+                currentLyricsKey = ""
+                currentLyrics = nil
+                activeLyricLineIndex = -1
+                stopLyricTransitionBurst()
+            }
+            return
+        }
+
+        let key = LyricsProvider.trackKey(title: mediaState.title, artist: mediaState.artist)
+        guard key != currentLyricsKey else { return }
+
+        currentLyricsKey = key
+        currentLyrics = nil
+        activeLyricLineIndex = -1
+        cachedWordLayoutKey = ""
+        cachedWordLayoutLineIndex = -1
+        cachedWordGroups = []
+        cachedWordTotalWidth = 0
+        lyricCameraScrollX = 0
+        lyricCameraLineIndex = -1
+        activeLyricLineChangedAt = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        stopLyricTransitionBurst()
+
+        let title = mediaState.title
+        let artist = mediaState.artist
+        let album = mediaState.album
+        let duration = mediaState.duration
+
+        LyricsProvider.shared.fetchLyrics(title: title, artist: artist, album: album, duration: duration) { [weak self] lyrics in
+            guard let self = self, self.currentLyricsKey == key else { return }
+            self.currentLyrics = lyrics
+            _ = self.syncActiveLyricIndex(elapsed: self.currentPlaybackElapsed(), animate: true)
+            if case .media = self.activeHUD {
+                self.configureMediaTickTimer()
+                self.needsDisplay = true
+            }
+        }
+    }
+
     func applyExternalMediaState(_ state: NowPlayingState) {
         var next = state
         // For browser/universal players (Zen YouTube, Chrome, IINA), sync live Play/Pause icon from real audio signal
@@ -400,11 +565,29 @@ final class CockpitView: NSView {
             next.isPlaying = isAudioPlaying
         }
         let trackChanged = (next.title != mediaState.title || next.artist != mediaState.artist || next.appBundleID != mediaState.appBundleID)
+
+        // Phase-locked monotonic clock smoothing:
+        // Routine 1s AppleScript polls have +-40-80ms IPC latency jitter. For the same actively-playing track,
+        // absorb tiny IPC jitter via a gentle phase-lock nudge so 60 FPS word-synced lyrics NEVER hitch or snap
+        // backward every second; snap immediately on genuine user seeks (>= 0.35s drift).
+        if !trackChanged && next.isPlaying && mediaState.isPlaying && !isScrubbingMedia && next.duration > 0 {
+            let now = Date()
+            let localElapsed = mediaState.interpolatedElapsed(at: now)
+            let incomingElapsed = next.interpolatedElapsed(at: now)
+            let drift = incomingElapsed - localElapsed
+            if abs(drift) < 0.35 {
+                next.elapsed = max(0, min(next.duration, localElapsed + drift * 0.14))
+                next.fetchedAt = now
+            }
+        }
+
         mediaState = next
         if trackChanged {
             mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
         }
         if case .media = activeHUD {
+            refreshLyricsForCurrentTrack()
+            _ = syncActiveLyricIndex(elapsed: currentPlaybackElapsed(), animate: !trackChanged)
             configureMediaTickTimer()
             needsDisplay = true
         }
@@ -424,6 +607,9 @@ final class CockpitView: NSView {
         jogAccumulatedSec = 0
         mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
         mediaMarqueeTickCount = 0
+        stopLyricTransitionBurst()
+        refreshLyricsForCurrentTrack()
+        _ = syncActiveLyricIndex(elapsed: currentPlaybackElapsed(), animate: false)
         needsDisplay = true
         resetMediaAutoDismissIfNeeded()
 
@@ -437,16 +623,37 @@ final class CockpitView: NSView {
             MediaController.shared.fetchNowPlaying(completion: onState)
         }
 
-        configureMediaTickTimer()
+        configureMediaTickTimer(force: true)
     }
 
-    /// Runs 30 FPS partial-rect marquee scrolling ONLY when Media Overlay is open AND text overflows;
-    /// otherwise ticks gently at 2 Hz for the elapsed timestamp (and stops completely on dismiss).
-    private func configureMediaTickTimer() {
+    /// Runs buttery 60 FPS partial-rect redraw ONLY when Media Overlay is open AND word-synced
+    /// karaoke lyrics are actively playing; 30 FPS when marquee text overflows; ~6.67 Hz for line-synced
+    /// lyrics; otherwise 2 Hz for the elapsed timestamp (and stops completely on dismiss).
+    private func configureMediaTickTimer(force: Bool = false) {
+        let metaMarquee = mediaMetaNeedsMarquee()
+        let lineMarquee = mediaLineLyricNeedsMarquee()
+        let wordAnim = mediaNeedsWordSyncAnimation()
+        let hasLyrics = hasActiveSyncedLyrics
+
+        let interval: TimeInterval
+        if wordAnim {
+            interval = 1.0 / 60.0
+        } else if metaMarquee || lineMarquee {
+            interval = 1.0 / 30.0
+        } else if hasLyrics {
+            interval = 0.15
+        } else {
+            interval = 0.5
+        }
+
+        if !force, mediaTickTimer != nil, abs(mediaTickInterval - interval) < 0.001 {
+            return
+        }
+
         mediaTickTimer?.invalidate()
-        let needsMarquee = mediaNeedsMarquee()
-        let interval: TimeInterval = needsMarquee ? (1.0 / 30.0) : 0.5
-        let metadataRefreshEvery = needsMarquee ? 30 : 2 // Sync Play/Pause, position & track every 1s while overlay is open
+        mediaTickInterval = interval
+        let metadataRefreshEvery = wordAnim ? 60 : ((metaMarquee || lineMarquee) ? 30 : (hasLyrics ? 7 : 2)) // ~1s metadata sync
+        let fullRedrawEvery = wordAnim ? 30 : ((metaMarquee || lineMarquee) ? 15 : (hasLyrics ? 3 : 1))      // ~2x/sec elapsed & scrubber
         let tick = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self = self, case .media = self.activeHUD else { return }
             if self.isScrubbingMedia { return }
@@ -459,28 +666,77 @@ final class CockpitView: NSView {
                 }
             }
 
-            if needsMarquee {
-                // Redraw only the text meta rect at 30 FPS; full redraw every ~0.5s for elapsed timestamp
-                if self.mediaMarqueeTickCount % 15 == 0 {
-                    self.needsDisplay = true
-                } else {
-                    self.setNeedsDisplay(self.mediaOverlayRects(for: self.bounds).meta)
+            let lyricChanged = self.syncActiveLyricIndex(elapsed: self.currentPlaybackElapsed())
+            if lyricChanged {
+                self.configureMediaTickTimer()
+            }
+
+            // Clear finished line transition state automatically on 60 FPS word-sync ticks
+            if self.previousLyricText != nil && self.lyricTransitionStart > 0 {
+                if CFAbsoluteTimeGetCurrent() - self.lyricTransitionStart >= Self.lyricTransitionDuration {
+                    self.previousLyricText = nil
                 }
-            } else {
+            }
+
+            if self.mediaMarqueeTickCount % fullRedrawEvery == 0 {
                 self.needsDisplay = true
+            } else if wordAnim || metaMarquee || lineMarquee {
+                let r = self.mediaOverlayRects(for: self.bounds)
+                if metaMarquee && (lineMarquee || wordAnim) && r.lyrics.width > 0 {
+                    // Refresh title marquee every other 60 FPS frame (=30 FPS) while lyrics stay silky 60 FPS
+                    if !wordAnim || self.mediaMarqueeTickCount % 2 == 0 {
+                        self.setNeedsDisplay(r.meta.union(r.lyrics))
+                    } else {
+                        self.setNeedsDisplay(r.lyrics)
+                    }
+                } else if metaMarquee {
+                    self.setNeedsDisplay(r.meta)
+                } else if r.lyrics.width > 0 {
+                    self.setNeedsDisplay(r.lyrics)
+                }
+            } else if lyricChanged {
+                let r = self.mediaOverlayRects(for: self.bounds)
+                if r.lyrics.width > 0 {
+                    self.setNeedsDisplay(r.lyrics)
+                }
             }
         }
-        tick.tolerance = needsMarquee ? 0.008 : 0.08
+        tick.tolerance = wordAnim ? 0.002 : ((metaMarquee || lineMarquee) ? 0.006 : (hasLyrics ? 0.03 : 0.08))
         RunLoop.main.add(tick, forMode: .common)
         mediaTickTimer = tick
     }
 
-    private func mediaNeedsMarquee() -> Bool {
+    private func mediaMetaNeedsMarquee() -> Bool {
         let r = mediaOverlayRects(for: bounds)
         let textW = mediaTextClipRect(metaRect: r.meta).width
         let titleW = measureTextWidth(mediaState.title, size: 10.5, weight: .semibold)
         let subW = measureTextWidth(mediaSubtitleText(), size: 8.5, weight: .medium)
         return titleW > textW || subW > textW
+    }
+
+    private func mediaLineLyricNeedsMarquee() -> Bool {
+        guard hasActiveSyncedLyrics else { return false }
+        let r = mediaOverlayRects(for: bounds)
+        guard r.lyrics.width > 0,
+              let active = currentLyrics?.activeLine(at: currentPlaybackElapsed()),
+              !active.line.isWordSynced,
+              !active.line.text.isEmpty else {
+            return false
+        }
+        let lyricClipW = mediaLyricsTextClipRect(lyricsRect: r.lyrics).width
+        return measureTextWidth(active.line.text, size: 10.5, weight: .semibold) > lyricClipW
+    }
+
+    private func mediaNeedsWordSyncAnimation() -> Bool {
+        guard hasActiveSyncedLyrics,
+              mediaState.isPlaying,
+              let lyrics = currentLyrics,
+              lyrics.isWordSynced,
+              let active = lyrics.activeLine(at: currentPlaybackElapsed()),
+              active.line.isWordSynced else {
+            return false
+        }
+        return true
     }
 
     // MARK: - Multi-Touch Handling (Pure Eyes-Free Volume, Brightness & Long-Press Media)
@@ -616,6 +872,8 @@ final class CockpitView: NSView {
             gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: curBright, now: now, settle: true))
             hudDismissTimer?.invalidate()
             mediaTickTimer?.invalidate()
+            mediaTickTimer = nil
+            mediaTickInterval = 0
             activeHUD = .brightness(value: curBright)
             needsDisplay = true
         }
@@ -762,6 +1020,8 @@ final class CockpitView: NSView {
                     gestureMode = .volumeSlide(st)
                     hudDismissTimer?.invalidate()
                     mediaTickTimer?.invalidate()
+                    mediaTickTimer = nil
+                    mediaTickInterval = 0
                     activeHUD = .volume(value: startVol, muted: AudioController.shared.isMuted())
                     needsDisplay = true
                 }
@@ -790,9 +1050,9 @@ final class CockpitView: NSView {
                 let targetSec = Double(scrubPreviewFraction) * mediaState.duration
                 mediaState.elapsed = targetSec
                 mediaState.fetchedAt = Date()
+                _ = syncActiveLyricIndex(elapsed: targetSec, animate: false)
                 MediaController.shared.seek(to: targetSec) { [weak self] state in
-                    self?.mediaState = state
-                    self?.needsDisplay = true
+                    self?.applyExternalMediaState(state)
                 }
             }
             resetMediaAutoDismissIfNeeded()
@@ -1133,10 +1393,8 @@ final class CockpitView: NSView {
             resetMediaAutoDismissIfNeeded()
             MediaController.shared.previousTrack { [weak self] state in
                 guard let self = self else { return }
-                self.mediaState = state
                 self.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
-                self.configureMediaTickTimer()
-                self.needsDisplay = true
+                self.applyExternalMediaState(state)
             }
         case .playPause:
             resetMediaAutoDismissIfNeeded()
@@ -1144,19 +1402,14 @@ final class CockpitView: NSView {
             mediaState.fetchedAt = Date()
             needsDisplay = true
             MediaController.shared.togglePlayPause { [weak self] state in
-                guard let self = self else { return }
-                self.mediaState = state
-                self.configureMediaTickTimer()
-                self.needsDisplay = true
+                self?.applyExternalMediaState(state)
             }
         case .next:
             resetMediaAutoDismissIfNeeded()
             MediaController.shared.nextTrack { [weak self] state in
                 guard let self = self else { return }
-                self.mediaState = state
                 self.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
-                self.configureMediaTickTimer()
-                self.needsDisplay = true
+                self.applyExternalMediaState(state)
             }
         case .skipBack:
             resetMediaAutoDismissIfNeeded()
@@ -1174,6 +1427,11 @@ final class CockpitView: NSView {
         hudDismissTimer = nil
         mediaTickTimer?.invalidate()
         mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        previousLyricText = nil
+        lyricTransitionStart = 0
         flashAnimTimer?.invalidate()
         flashAnimTimer = nil
         cancelSliderSyncAndEase()
@@ -1221,6 +1479,11 @@ final class CockpitView: NSView {
 
     // MARK: - Single Tap Panel Interactions
     private func handleSingleTap(at point: NSPoint) {
+        // Keep Media Overlay active if user taps track info or lyrics area (close via X button)
+        if case .media = activeHUD {
+            resetMediaAutoDismissIfNeeded()
+            return
+        }
         // Dismiss any active toast, inspector, or agent flash if tapped
         if case .infoToast = activeHUD {
             dismissActiveHUD()
@@ -2638,6 +2901,7 @@ final class CockpitView: NSView {
         let playPause: NSRect
         let next: NSRect
         let meta: NSRect
+        let lyrics: NSRect
         let scrubberHit: NSRect
         let scrubberTrack: CGRect
         let skipBack: NSRect
@@ -2660,11 +2924,26 @@ final class CockpitView: NSView {
         let closeW: CGFloat = 38
         let closeR = NSRect(x: rect.width - padX - closeW, y: btnY, width: closeW, height: btnH)
 
+        let showLyrics = hasActiveSyncedLyrics
         let metaX = nextR.maxX + 10
-        let metaW: CGFloat = min(256, max(160, rect.width * 0.255))
+        let metaW: CGFloat = showLyrics
+            ? min(214, max(150, rect.width * 0.213))
+            : min(256, max(160, rect.width * 0.255))
         let metaR = NSRect(x: metaX, y: 0, width: metaW, height: h)
 
-        let scrubAreaX = metaR.maxX + 10
+        let lyricsR: NSRect
+        let scrubAreaX: CGFloat
+        if showLyrics {
+            let lyricsX = metaR.maxX + 8
+            let availableAfterMeta = max(260, closeR.minX - lyricsX - 10)
+            let lyricsW = min(304, max(150, floor(availableAfterMeta * 0.545)))
+            lyricsR = NSRect(x: lyricsX, y: btnY, width: lyricsW, height: btnH)
+            scrubAreaX = lyricsR.maxX + 8
+        } else {
+            lyricsR = .zero
+            scrubAreaX = metaR.maxX + 10
+        }
+
         let scrubAreaW = max(120, closeR.minX - scrubAreaX - 10)
         let scrubHit = NSRect(x: scrubAreaX, y: 0, width: scrubAreaW, height: h)
 
@@ -2685,6 +2964,7 @@ final class CockpitView: NSView {
             playPause: playR,
             next: nextR,
             meta: metaR,
+            lyrics: lyricsR,
             scrubberHit: scrubHit,
             scrubberTrack: trackR,
             skipBack: skipBackR,
@@ -2745,7 +3025,8 @@ final class CockpitView: NSView {
         }
 
         // Marquee-scrolling Title & Subtitle (pauses 1.5s, then smoothly scrolls if overflowing!)
-        let elapsedSinceOpen = max(0, CFAbsoluteTimeGetCurrent() - mediaOverlayStartTime)
+        let nowTime = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        let elapsedSinceOpen = max(0, nowTime - mediaOverlayStartTime)
         drawMarqueeText(
             ctx: ctx,
             text: mediaState.title,
@@ -2766,6 +3047,12 @@ final class CockpitView: NSView {
             color: NSColor(calibratedWhite: 0.56, alpha: 1.0),
             elapsed: elapsedSinceOpen
         )
+
+        // Live Time-Synced Lyrics Pill (between song metadata and player scrubber when supported)
+        if r.lyrics.width > 0, let lyrics = currentLyrics {
+            let curElapsed = currentPlaybackElapsed()
+            drawMediaLyricsPill(ctx: ctx, rect: r.lyrics, lyrics: lyrics, elapsed: curElapsed, nowTime: nowTime, accent: accent)
+        }
 
         // Interactive Media Scrubber
         if mediaState.canSeek && mediaState.duration > 0 {
@@ -2875,6 +3162,409 @@ final class CockpitView: NSView {
         }
     }
 
+    private func drawMediaLyricsPill(ctx: CGContext, rect: NSRect, lyrics: SyncedLyrics, elapsed: Double, nowTime: CFAbsoluteTime, accent: NSColor) {
+        let pillBg = NSColor(calibratedWhite: 0.085, alpha: 1.0)
+        let path = CGPath(roundedRect: rect, cornerWidth: 6.0, cornerHeight: 6.0, transform: nil)
+
+        // Smooth Apple Music-style transition progress (0.0 -> 1.0 over 0.36s)
+        let rawProgress: Double
+        if !isScrubbingMedia && lyricTransitionStart > 0 {
+            rawProgress = min(1.0, max(0.0, (nowTime - lyricTransitionStart) / Self.lyricTransitionDuration))
+        } else {
+            rawProgress = 1.0
+        }
+        let isTransitioning = rawProgress < 1.0
+
+        // Gentle border + note highlight pulse on line transition
+        let pulse = isTransitioning ? CGFloat(sin(rawProgress * .pi)) : 0.0
+        ctx.saveGState()
+        ctx.setFillColor(pillBg.cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+        let borderAlpha: CGFloat = isScrubbingMedia ? 0.55 : (0.22 + 0.18 * pulse)
+        ctx.setStrokeColor(accent.withAlphaComponent(borderAlpha).cgColor)
+        ctx.setLineWidth(0.75)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        if let noteImg = cachedTintedSymbol("music.note", pointSize: 10.0, color: accent) {
+            let sz = noteImg.size
+            let noteAlpha: CGFloat = isScrubbingMedia ? 1.0 : (0.85 + 0.15 * pulse)
+            noteImg.draw(
+                in: NSRect(
+                    x: rect.minX + 7.5,
+                    y: rect.midY - sz.height / 2.0,
+                    width: sz.width,
+                    height: sz.height
+                ),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: noteAlpha
+            )
+        }
+
+        let clipRect = mediaLyricsTextClipRect(lyricsRect: rect)
+        let baseY = rect.minY + 6.0
+        let slideDist: CGFloat = 6.5
+
+        // Apple-style sequential fade-out -> fade-in with gentle upward glide (zero letter overlap):
+        // Phase 1 [0.00 ... 0.44]: outgoing line glides gently upward & fades smoothly to 0
+        // Phase 2 [0.40 ... 1.00]: incoming line glides gently up from below & fades smoothly to 1
+        let outProgress = min(1.0, rawProgress / 0.44)
+        let outSmooth = CGFloat(outProgress * outProgress * (3.0 - 2.0 * outProgress))
+        let outAlpha = CGFloat(1.0 - outSmooth)
+
+        let inProgress = min(1.0, max(0.0, (rawProgress - 0.40) / 0.60))
+        let inEaseOut = CGFloat(1.0 - pow(1.0 - inProgress, 3.0))
+        let inAlpha = CGFloat(inProgress * inProgress * (3.0 - 2.0 * inProgress))
+
+        // 1. Outgoing previous lyric line (glides upward & fades out cleanly)
+        if isTransitioning, outAlpha > 0.01, let prevText = previousLyricText, !prevText.isEmpty {
+            let outColor = NSColor(calibratedWhite: 0.96, alpha: outAlpha)
+            let outY = baseY + slideDist * outSmooth
+            drawMarqueeText(
+                ctx: ctx,
+                text: prevText,
+                clipRect: clipRect,
+                y: outY,
+                size: 10.5,
+                weight: .semibold,
+                color: outColor,
+                elapsed: 0.0,
+                pauseDuration: 10.0,
+                speedPtsPerSec: 36.0,
+                fadeColor: pillBg,
+                fadeWidth: 14.0
+            )
+        }
+
+        // 2. Active incoming lyric line (rises smoothly into center & fades in crisply)
+        if let active = lyrics.activeLine(at: elapsed), !active.line.text.isEmpty {
+            let activeAlpha: CGFloat = isTransitioning ? inAlpha : 1.0
+            if activeAlpha > 0.01 {
+                let inY = isTransitioning ? (baseY - slideDist * (1.0 - inEaseOut)) : baseY
+                if active.line.isWordSynced {
+                    drawWordSyncedLyricLine(
+                        ctx: ctx,
+                        lineIndex: active.index,
+                        line: active.line,
+                        elapsed: elapsed,
+                        nowTime: nowTime,
+                        clipRect: clipRect,
+                        y: inY,
+                        lineAlpha: activeAlpha,
+                        accent: accent,
+                        pillBg: pillBg
+                    )
+                } else {
+                    let baseColor = isScrubbingMedia
+                        ? NSColor(calibratedRed: 0.72, green: 0.98, blue: 0.85, alpha: 1.0)
+                        : NSColor(calibratedWhite: 0.96, alpha: 1.0)
+                    let textColor = baseColor.withAlphaComponent(activeAlpha)
+                    let lineElapsed = (isScrubbingMedia || isTransitioning) ? 0.0 : max(0, nowTime - activeLyricLineChangedAt)
+                    drawMarqueeText(
+                        ctx: ctx,
+                        text: active.line.text,
+                        clipRect: clipRect,
+                        y: inY,
+                        size: 10.5,
+                        weight: .semibold,
+                        color: textColor,
+                        elapsed: lineElapsed,
+                        pauseDuration: 0.75,
+                        speedPtsPerSec: 36.0,
+                        fadeColor: pillBg,
+                        fadeWidth: 14.0
+                    )
+                }
+            }
+        } else {
+            // Calm placeholder during intro or instrumental break so layout stays rock-steady
+            let dotsAlpha: CGFloat = isTransitioning ? (0.36 * inAlpha) : 0.36
+            if dotsAlpha > 0.01 {
+                drawText(
+                    "·  ·  ·",
+                    at: NSPoint(x: clipRect.minX + 4.0, y: rect.minY + 5.5),
+                    size: 11.0,
+                    weight: .bold,
+                    color: NSColor(calibratedWhite: 1.0, alpha: dotsAlpha)
+                )
+            }
+        }
+    }
+
+    /// Apple Music-style 60 FPS word-by-word & syllable-by-syllable animated karaoke renderer:
+    /// - Cached per-line word layout (zero per-frame string measurements)
+    /// - Sub-pixel font positioning (eliminates integer-pixel vertical/horizontal stepping)
+    /// - Soft feathered liquid-light sweep mask (`beginTransparencyLayer` + `.destinationIn` gradient)
+    /// - Critically-damped smooth camera panning on long lines
+    private func drawWordSyncedLyricLine(
+        ctx: CGContext,
+        lineIndex: Int,
+        line: LyricLine,
+        elapsed: Double,
+        nowTime: CFAbsoluteTime,
+        clipRect: CGRect,
+        y: CGFloat,
+        lineAlpha: CGFloat,
+        accent: NSColor,
+        pillBg: NSColor
+    ) {
+        let font = Self.cachedFont(size: 10.5, weight: .semibold, mono: false)
+
+        // Reuse cached word layout for this track & line index across all 60 FPS frames
+        if cachedWordLayoutKey != currentLyricsKey || cachedWordLayoutLineIndex != lineIndex || cachedWordGroups.isEmpty {
+            let measureAttrs: [NSAttributedString.Key: Any] = [.font: font]
+            let spaceW = (" " as NSString).size(withAttributes: measureAttrs).width
+
+            var built: [CachedLyricWordGroup] = []
+            built.reserveCapacity(line.words.count)
+
+            var cursorX: CGFloat = 0
+            var i = 0
+            while i < line.words.count {
+                var syls: [LyricWord] = [line.words[i]]
+                while !syls.last!.trailingSpace && (i + 1) < line.words.count {
+                    i += 1
+                    syls.append(line.words[i])
+                }
+                let groupText = syls.map { $0.text }.joined()
+                let groupW = (groupText as NSString).size(withAttributes: measureAttrs).width
+
+                var offsets: [(startX: CGFloat, endX: CGFloat)] = []
+                if syls.count == 1 {
+                    offsets.append((0, groupW))
+                } else {
+                    var prefix = ""
+                    var prevX: CGFloat = 0
+                    for s in syls {
+                        prefix.append(s.text)
+                        let nextX = (prefix as NSString).size(withAttributes: measureAttrs).width
+                        offsets.append((prevX, nextX))
+                        prevX = nextX
+                    }
+                }
+
+                built.append(CachedLyricWordGroup(
+                    syllables: syls,
+                    text: groupText,
+                    startTime: syls.first!.startTime,
+                    endTime: syls.last!.endTime,
+                    x: cursorX,
+                    width: groupW,
+                    syllableOffsets: offsets
+                ))
+                cursorX += groupW + (syls.last!.trailingSpace ? spaceW : 0)
+                i += 1
+            }
+
+            cachedWordLayoutKey = currentLyricsKey
+            cachedWordLayoutLineIndex = lineIndex
+            cachedWordGroups = built
+            cachedWordTotalWidth = cursorX
+        }
+
+        let groups = cachedWordGroups
+        let totalW = cachedWordTotalWidth
+        let t = elapsed + 0.05
+
+        // Compute continuous horizontal vocal sweep position for smooth camera panning on long lines
+        var sweepX: CGFloat = 0
+        for g in groups {
+            if t >= g.endTime {
+                sweepX = g.x + g.width
+            } else if t >= g.startTime {
+                sweepX = g.x
+                for (idx, syl) in g.syllables.enumerated() {
+                    let off = g.syllableOffsets[idx]
+                    if t >= syl.endTime {
+                        sweepX = g.x + off.endX
+                    } else if t >= syl.startTime {
+                        let frac = CGFloat(min(1.0, max(0.0, (t - syl.startTime) / max(0.06, syl.endTime - syl.startTime))))
+                        sweepX = g.x + off.startX + (off.endX - off.startX) * frac
+                        break
+                    } else {
+                        break
+                    }
+                }
+                break
+            } else {
+                break
+            }
+        }
+
+        let maxScroll = max(0, totalW - clipRect.width)
+        let targetScrollX: CGFloat = maxScroll > 0
+            ? min(maxScroll, max(0, sweepX - clipRect.width * 0.48))
+            : 0
+
+        // Exponentially damped 60 FPS camera follow (instant snap on line switch or scrubbing)
+        let scrollX: CGFloat
+        if maxScroll <= 0 {
+            lyricCameraScrollX = 0
+            lyricCameraLineIndex = lineIndex
+            lyricCameraLastTime = nowTime
+            scrollX = 0
+        } else if lyricCameraLineIndex != lineIndex || isScrubbingMedia || previewTimeOverride != nil {
+            lyricCameraLineIndex = lineIndex
+            lyricCameraScrollX = targetScrollX
+            lyricCameraLastTime = nowTime
+            scrollX = targetScrollX
+        } else {
+            let dt = min(0.08, max(0.001, nowTime - lyricCameraLastTime))
+            lyricCameraLastTime = nowTime
+            let alpha = CGFloat(1.0 - exp(-dt * 11.0)) // Smooth ~90ms spring-like camera ease
+            lyricCameraScrollX += (targetScrollX - lyricCameraScrollX) * alpha
+            scrollX = lyricCameraScrollX
+        }
+
+        let dimColor = NSColor(calibratedWhite: 1.0, alpha: 0.34 * lineAlpha)
+        let sungColor = isScrubbingMedia
+            ? NSColor(calibratedRed: 0.72, green: 0.98, blue: 0.85, alpha: 0.95 * lineAlpha)
+            : NSColor(calibratedWhite: 0.96, alpha: 0.92 * lineAlpha)
+        let activeLitColor = isScrubbingMedia
+            ? NSColor(calibratedRed: 0.82, green: 1.0, blue: 0.90, alpha: lineAlpha)
+            : NSColor(calibratedWhite: 1.0, alpha: lineAlpha)
+        let glowColor = (isScrubbingMedia ? accent : NSColor.white).withAlphaComponent(0.36 * lineAlpha).cgColor
+
+        let dimAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: dimColor]
+        let sungAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sungColor]
+        let litAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: activeLitColor]
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let maskOpaque = NSColor.white.withAlphaComponent(1.0).cgColor
+        let maskClear = NSColor.white.withAlphaComponent(0.0).cgColor
+        let sweepGradient = CGGradient(colorsSpace: cs, colors: [maskOpaque, maskClear] as CFArray, locations: [0, 1])
+
+        ctx.saveGState()
+        ctx.clip(to: clipRect)
+        // Enable true sub-pixel glyph positioning so vertical float & horizontal pan never step by whole pixels!
+        ctx.setAllowsFontSubpixelPositioning(true)
+        ctx.setShouldSubpixelPositionFonts(true)
+        ctx.setAllowsFontSubpixelQuantization(false)
+        ctx.setShouldSubpixelQuantizeFonts(false)
+
+        let maxLift: CGFloat = 1.45
+        let settleDuration: Double = 0.28
+
+        for g in groups {
+            let drawX = clipRect.minX + g.x - scrollX
+            if drawX + g.width < clipRect.minX - 6 || drawX > clipRect.maxX + 6 {
+                continue
+            }
+
+            if t < g.startTime {
+                // Upcoming word: crisp translucent white waiting to be sung
+                (g.text as NSString).draw(at: NSPoint(x: drawX, y: y), withAttributes: dimAttrs)
+            } else if t >= g.endTime {
+                // Completed word: smoothly glides from +1.45pt lift back down to baseline
+                let sinceEnd = t - g.endTime
+                let lift: CGFloat
+                if !isScrubbingMedia && sinceEnd < settleDuration {
+                    let p = CGFloat(sinceEnd / settleDuration)
+                    let ease = p * p * (3.0 - 2.0 * p)
+                    lift = maxLift * (1.0 - ease)
+                } else {
+                    lift = 0
+                }
+                (g.text as NSString).draw(at: NSPoint(x: drawX, y: y + lift), withAttributes: sungAttrs)
+            } else {
+                // Actively being sung word: smooth sub-pixel float + Apple liquid-light feathered sweep!
+                let wordDur = max(0.08, g.endTime - g.startTime)
+                let riseDur = min(0.16, wordDur * 0.45)
+                let riseP = min(1.0, max(0.0, (t - g.startTime) / max(0.04, riseDur)))
+                let riseEase = CGFloat(1.0 - pow(1.0 - riseP, 3.0))
+                let lift: CGFloat = isScrubbingMedia ? maxLift : (maxLift * riseEase)
+
+                // Exact progress across syllables inside this word
+                var localFillW: CGFloat = 0
+                for (idx, syl) in g.syllables.enumerated() {
+                    let off = g.syllableOffsets[idx]
+                    if t >= syl.endTime {
+                        localFillW = off.endX
+                    } else if t >= syl.startTime {
+                        let frac = CGFloat(min(1.0, max(0.0, (t - syl.startTime) / max(0.06, syl.endTime - syl.startTime))))
+                        localFillW = off.startX + (off.endX - off.startX) * frac
+                        break
+                    } else {
+                        break
+                    }
+                }
+
+                let drawPt = NSPoint(x: drawX, y: y + lift)
+                // Base dim pass for the unsung remainder of the word
+                (g.text as NSString).draw(at: drawPt, withAttributes: dimAttrs)
+
+                // Soft feathered liquid-light sweep pass (zero hard clipping edge!)
+                let feather: CGFloat = min(11.0, max(5.0, g.width * 0.28))
+                let wordLayerRect = CGRect(
+                    x: drawX - 5.0,
+                    y: clipRect.minY,
+                    width: g.width + 10.0,
+                    height: clipRect.height
+                )
+                ctx.saveGState()
+                ctx.beginTransparencyLayer(in: wordLayerRect, auxiliaryInfo: nil)
+                ctx.setShadow(offset: .zero, blur: 3.4, color: glowColor)
+                (g.text as NSString).draw(at: drawPt, withAttributes: litAttrs)
+                ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+                if let grad = sweepGradient {
+                    let sweepFrac = g.width > 0 ? (localFillW / g.width) : 1.0
+                    let edgeX = (drawX - feather * 0.45) + (g.width + feather) * sweepFrac
+                    ctx.setBlendMode(.destinationIn)
+                    ctx.drawLinearGradient(
+                        grad,
+                        start: CGPoint(x: edgeX - feather * 0.55, y: clipRect.midY),
+                        end: CGPoint(x: edgeX + feather * 0.45, y: clipRect.midY),
+                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                    )
+                }
+                ctx.endTransparencyLayer()
+                ctx.restoreGState()
+            }
+        }
+
+        // Background-matched edge fades when panning a long word-synced line
+        if maxScroll > 0 {
+            let fadeW: CGFloat = 14.0
+            let clearBg = pillBg.withAlphaComponent(0.0).cgColor
+            let solidBg = pillBg.cgColor
+            if scrollX < maxScroll - 1.0,
+               let rightGrad = CGGradient(colorsSpace: cs, colors: [clearBg, solidBg] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(
+                    rightGrad,
+                    start: CGPoint(x: clipRect.maxX - fadeW, y: clipRect.midY),
+                    end: CGPoint(x: clipRect.maxX, y: clipRect.midY),
+                    options: []
+                )
+            }
+            if scrollX > 1.0,
+               let leftGrad = CGGradient(colorsSpace: cs, colors: [solidBg, clearBg] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(
+                    leftGrad,
+                    start: CGPoint(x: clipRect.minX, y: clipRect.midY),
+                    end: CGPoint(x: clipRect.minX + fadeW, y: clipRect.midY),
+                    options: []
+                )
+            }
+        }
+
+        ctx.restoreGState()
+    }
+
+    private func mediaLyricsTextClipRect(lyricsRect: NSRect) -> CGRect {
+        let leftInset: CGFloat = 21.0
+        let rightInset: CGFloat = 7.0
+        return CGRect(
+            x: lyricsRect.minX + leftInset,
+            y: lyricsRect.minY + 1.0,
+            width: max(40.0, lyricsRect.width - leftInset - rightInset),
+            height: max(12.0, lyricsRect.height - 2.0)
+        )
+    }
+
     private func mediaTextClipRect(metaRect: NSRect) -> CGRect {
         let leftInset: CGFloat = (mediaState.artwork != nil) ? 33.0 : 0.0
         let rightInset: CGFloat = (mediaState.appIcon != nil) ? 31.0 : 0.0
@@ -2895,9 +3585,22 @@ final class CockpitView: NSView {
         return (text as NSString).size(withAttributes: [.font: font]).width
     }
 
-    /// Spotify / iOS-style marquee text: displays stationary for 1.5s, then smoothly scrolls
-    /// in a seamless loop with subtle OLED black edge fades whenever the text overflows clipRect.
-    private func drawMarqueeText(ctx: CGContext, text: String, clipRect: CGRect, y: CGFloat, size: CGFloat, weight: NSFont.Weight, color: NSColor, elapsed: TimeInterval) {
+    /// Spotify / iOS-style marquee text: displays stationary for `pauseDuration`, then smoothly scrolls
+    /// in a seamless loop with subtle edge fades whenever the text overflows clipRect.
+    private func drawMarqueeText(
+        ctx: CGContext,
+        text: String,
+        clipRect: CGRect,
+        y: CGFloat,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        color: NSColor,
+        elapsed: TimeInterval,
+        pauseDuration: Double = 1.5,
+        speedPtsPerSec: Double = 28.0,
+        fadeColor: NSColor = .black,
+        fadeWidth: CGFloat = 8.0
+    ) {
         let font = NSFont.systemFont(ofSize: size, weight: weight)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let textW = (text as NSString).size(withAttributes: attrs).width
@@ -2911,8 +3614,6 @@ final class CockpitView: NSView {
             return
         }
 
-        let pauseDuration: Double = 1.5
-        let speedPtsPerSec: Double = 28.0
         let gap: CGFloat = 36.0
         let cycleDist = Double(textW + gap)
         let scrollDuration = cycleDist / speedPtsPerSec
@@ -2931,12 +3632,12 @@ final class CockpitView: NSView {
             (text as NSString).draw(at: NSPoint(x: clipRect.minX - offset + textW + gap, y: y), withAttributes: attrs)
         }
 
-        // Subtle OLED black edge fade on right (and left while actively scrolling)
-        let fadeW: CGFloat = 8.0
+        // Subtle background-matched edge fade on right (and left while actively scrolling)
+        let fadeW: CGFloat = fadeWidth
         let cs = CGColorSpaceCreateDeviceRGB()
-        let clearBlack = NSColor.black.withAlphaComponent(0.0).cgColor
-        let solidBlack = NSColor.black.cgColor
-        if let rightGrad = CGGradient(colorsSpace: cs, colors: [clearBlack, solidBlack] as CFArray, locations: [0, 1]) {
+        let clearBg = fadeColor.withAlphaComponent(0.0).cgColor
+        let solidBg = fadeColor.cgColor
+        if let rightGrad = CGGradient(colorsSpace: cs, colors: [clearBg, solidBg] as CFArray, locations: [0, 1]) {
             ctx.drawLinearGradient(
                 rightGrad,
                 start: CGPoint(x: clipRect.maxX - fadeW, y: clipRect.midY),
@@ -2944,7 +3645,7 @@ final class CockpitView: NSView {
                 options: []
             )
         }
-        if offset > 1.0, let leftGrad = CGGradient(colorsSpace: cs, colors: [solidBlack, clearBlack] as CFArray, locations: [0, 1]) {
+        if offset > 1.0, let leftGrad = CGGradient(colorsSpace: cs, colors: [solidBg, clearBg] as CFArray, locations: [0, 1]) {
             ctx.drawLinearGradient(
                 leftGrad,
                 start: CGPoint(x: clipRect.minX, y: clipRect.midY),
@@ -3268,8 +3969,74 @@ final class CockpitView: NSView {
             fetchedAt: Date()
         )
         view.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
+        view.currentLyrics = nil
         view.activeHUD = .media
         saveFramed("media-overlay.png")
+
+        // 4b. Media Overlay with Live Time-Synced Lyrics (Spotify)
+        let spotifyIcon: NSImage? = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client")
+            .map { NSWorkspace.shared.icon(forFile: $0.path) } ?? musicIcon
+        view.mediaState = NowPlayingState(
+            source: .spotify,
+            title: "Midnight City",
+            artist: "M83",
+            album: "Hurry Up, We're Dreaming",
+            duration: 243,
+            elapsed: 43.95,
+            isPlaying: true,
+            canSeek: true,
+            artwork: sampleArt,
+            appIcon: spotifyIcon,
+            appBundleID: "com.spotify.client",
+            fetchedAt: Date()
+        )
+        view.currentLyrics = SyncedLyrics(
+            lines: [
+                LyricLine(
+                    time: 37.654,
+                    endTime: 41.191,
+                    text: "Waitin‘ in a car",
+                    words: [
+                        LyricWord(startTime: 37.654, endTime: 38.321, text: "Waitin‘", trailingSpace: true),
+                        LyricWord(startTime: 38.321, endTime: 38.587, text: "in", trailingSpace: true),
+                        LyricWord(startTime: 38.587, endTime: 38.905, text: "a", trailingSpace: true),
+                        LyricWord(startTime: 38.905, endTime: 41.191, text: "car", trailingSpace: false)
+                    ]
+                ),
+                LyricLine(
+                    time: 42.204,
+                    endTime: 46.334,
+                    text: "Waitin‘ for a ride in the dark",
+                    words: [
+                        LyricWord(startTime: 42.204, endTime: 42.820, text: "Waitin‘", trailingSpace: true),
+                        LyricWord(startTime: 42.820, endTime: 43.137, text: "for", trailingSpace: true),
+                        LyricWord(startTime: 43.137, endTime: 43.455, text: "a", trailingSpace: true),
+                        LyricWord(startTime: 43.455, endTime: 44.252, text: "ride", trailingSpace: true),
+                        LyricWord(startTime: 44.252, endTime: 44.404, text: "in", trailingSpace: true),
+                        LyricWord(startTime: 44.404, endTime: 44.588, text: "the", trailingSpace: true),
+                        LyricWord(startTime: 44.588, endTime: 46.334, text: "dark", trailingSpace: false)
+                    ]
+                )
+            ],
+            instrumental: false,
+            isWordSynced: true
+        )
+        view.activeLyricLineChangedAt = CFAbsoluteTimeGetCurrent()
+        view.lyricTransitionStart = 0
+        view.previousLyricText = nil
+        saveFramed("media-overlay-lyrics.png")
+
+        // Mid-transition frame (~68% through Apple-style fade out -> fade in glide)
+        let midT = CFAbsoluteTimeGetCurrent()
+        view.previewTimeOverride = midT
+        view.previousLyricText = "Waitin‘ in a car"
+        view.lyricTransitionStart = midT - (Self.lyricTransitionDuration * 0.68)
+        view.activeLyricLineChangedAt = view.lyricTransitionStart
+        saveFramed("media-overlay-lyrics-transition.png")
+        view.previewTimeOverride = nil
+        view.previousLyricText = nil
+        view.lyricTransitionStart = 0
+        view.currentLyrics = nil
 
         // 5. Eyes-Free Volume Slider HUD
         view.activeHUD = .volume(value: 0.68, muted: false)

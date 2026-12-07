@@ -14,6 +14,7 @@ struct NowPlayingState {
     var source: Source = .universal
     var title: String = "No Active Media"
     var artist: String = ""
+    var album: String = ""
     var duration: Double = 0
     var elapsed: Double = 0
     var isPlaying: Bool = false
@@ -91,6 +92,7 @@ final class MediaController {
         let playerState = (info["Player State"] as? String ?? "").lowercased()
         let title = info["Name"] as? String ?? ""
         let artist = info["Artist"] as? String ?? ""
+        let album = info["Album"] as? String ?? ""
         // Spotify broadcasts Duration in seconds (only convert if unexpectedly in ms > 24h)
         let rawDur = (info["Duration"] as? NSNumber)?.doubleValue ?? 0
         let dur = rawDur > 86400 ? (rawDur / 1000.0) : rawDur
@@ -109,6 +111,7 @@ final class MediaController {
                 source: .spotify,
                 title: title,
                 artist: artist,
+                album: album,
                 duration: dur,
                 elapsed: pos,
                 isPlaying: isPlaying,
@@ -141,6 +144,7 @@ final class MediaController {
         let playerState = (info["Player State"] as? String ?? "").lowercased()
         let title = info["Name"] as? String ?? ""
         let artist = info["Artist"] as? String ?? ""
+        let album = info["Album"] as? String ?? ""
         // Apple Music always broadcasts Total Time in milliseconds
         let rawDur = (info["Total Time"] as? NSNumber)?.doubleValue ?? 0
         let dur = rawDur / 1000.0
@@ -161,6 +165,7 @@ final class MediaController {
                 source: .music,
                 title: title,
                 artist: artist,
+                album: album,
                 duration: dur,
                 elapsed: prevPos,
                 isPlaying: isPlaying,
@@ -682,13 +687,17 @@ final class MediaController {
                 if pState is "stopped" then return "NONE"
                 set tName to name of current track
                 set tArtist to artist of current track
+                set tAlbum to ""
+                try
+                    set tAlbum to album of current track
+                end try
                 set tDur to (duration of current track) / 1000.0
                 set tPos to player position
                 set tArt to ""
                 try
                     set tArt to artwork url of current track
                 end try
-                return pState & "|||" & tName & "|||" & tArtist & "|||" & (tDur as string) & "|||" & (tPos as string) & "|||" & tArt
+                return pState & "|||" & tName & "|||" & tArtist & "|||" & (tDur as string) & "|||" & (tPos as string) & "|||" & tArt & "|||" & tAlbum
             on error
                 return "NONE"
             end try
@@ -702,12 +711,14 @@ final class MediaController {
         let title = parts[1].isEmpty ? "Spotify" : parts[1]
         let artist = parts[2]
         let artURL = parts.count >= 6 ? parts[5] : ""
+        let album = parts.count >= 7 ? parts[6] : ""
         let cacheKey = "spotify|\(title)|\(artist)"
         let art = resolveArtwork(cacheKey: cacheKey, spotifyURL: artURL, isMusic: false)
         return NowPlayingState(
             source: .spotify,
             title: title,
             artist: artist,
+            album: album,
             duration: dur,
             elapsed: pos,
             isPlaying: parts[0].lowercased() == "playing",
@@ -734,9 +745,13 @@ final class MediaController {
                 if pState is "stopped" then return "NONE"
                 set tName to name of current track
                 set tArtist to artist of current track
+                set tAlbum to ""
+                try
+                    set tAlbum to album of current track
+                end try
                 set tDur to duration of current track
                 set tPos to player position
-                return pState & "|||" & tName & "|||" & tArtist & "|||" & (tDur as string) & "|||" & (tPos as string)
+                return pState & "|||" & tName & "|||" & tArtist & "|||" & (tDur as string) & "|||" & (tPos as string) & "|||" & tAlbum
             on error
                 return "NONE"
             end try
@@ -749,11 +764,13 @@ final class MediaController {
         let pos = Double(parts[4].replacingOccurrences(of: ",", with: ".")) ?? 0
         let title = parts[1].isEmpty ? "Music" : parts[1]
         let artist = parts[2]
+        let album = parts.count >= 6 ? parts[5] : ""
         let art = resolveArtwork(cacheKey: "music|\(title)|\(artist)", spotifyURL: nil, isMusic: true)
         return NowPlayingState(
             source: .music,
             title: title,
             artist: artist,
+            album: album,
             duration: dur,
             elapsed: pos,
             isPlaying: parts[0].lowercased() == "playing",
