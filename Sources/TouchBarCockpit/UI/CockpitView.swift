@@ -73,6 +73,11 @@ final class CockpitView: NSView {
     private var lyricCameraScrollX: CGFloat = 0
     private var lyricCameraLineIndex: Int = -1
     private var lyricCameraLastTime: CFAbsoluteTime = 0
+    private var lastRenderedMediaSecond: Int = -1
+
+    // 60 FPS SwiftUI-style `.contentTransition(.numericText())` Odometer Digit Roller
+    private let numericRoller = NumericTextRoller()
+    private var numericRollTimer: Timer?
 
     private enum MediaButton {
         case prev, playPause, next, skipBack, skipFwd, close
@@ -176,6 +181,9 @@ final class CockpitView: NSView {
         wantsRestingTouches = false
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+        numericRoller.onNeedsAnimation = { [weak self] in
+            self?.startNumericRollBurst()
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -252,7 +260,64 @@ final class CockpitView: NSView {
 
     func setMascotAnimationAllowed(_ allowed: Bool) {
         isMascotAnimationAllowed = allowed
+        if !allowed {
+            stopNumericRollBurst()
+        }
         configureMascotTimer()
+    }
+
+    private func startNumericRollBurst() {
+        guard isMascotAnimationAllowed, previewTimeOverride == nil else { return }
+        guard numericRollTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self, self.isMascotAnimationAllowed else {
+                t.invalidate()
+                self?.numericRollTimer = nil
+                return
+            }
+            if let dirty = self.numericRoller.activeDirtyRect() {
+                self.setNeedsDisplay(dirty)
+            } else {
+                t.invalidate()
+                self.numericRollTimer = nil
+            }
+        }
+        timer.tolerance = 0.002
+        RunLoop.main.add(timer, forMode: .common)
+        numericRollTimer = timer
+    }
+
+    private func stopNumericRollBurst() {
+        numericRollTimer?.invalidate()
+        numericRollTimer = nil
+    }
+
+    private func drawRollingNumeric(
+        ctx: CGContext,
+        key: String,
+        text: String,
+        anchorX: CGFloat,
+        y: CGFloat,
+        alignment: NumericTextRoller.Alignment,
+        size: CGFloat,
+        weight: NSFont.Weight,
+        color: NSColor,
+        animate: Bool = true
+    ) {
+        let font = Self.cachedFont(size: size, weight: weight, mono: true)
+        let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        numericRoller.draw(
+            ctx: ctx,
+            key: key,
+            text: text,
+            anchorX: anchorX,
+            y: y,
+            alignment: alignment,
+            font: font,
+            color: color,
+            animate: animate,
+            now: now
+        )
     }
 
     private func mascotSlotRect(in thermalRect: NSRect) -> NSRect {
@@ -346,6 +411,8 @@ final class CockpitView: NSView {
         isScrubbingMedia = false
         isMediaOverlayPinned = false
         activeHUD = .none
+        stopNumericRollBurst()
+        numericRoller.resetPrefix("home.")
         configureMascotTimer()
         needsDisplay = true
     }
@@ -585,6 +652,8 @@ final class CockpitView: NSView {
         mediaState = next
         if trackChanged {
             mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
+            lastRenderedMediaSecond = -1
+            numericRoller.reset(key: "media.elapsed")
         }
         if case .media = activeHUD {
             refreshLyricsForCurrentTrack()
@@ -608,6 +677,9 @@ final class CockpitView: NSView {
         jogAccumulatedSec = 0
         mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
         mediaMarqueeTickCount = 0
+        lastRenderedMediaSecond = -1
+        stopNumericRollBurst()
+        numericRoller.reset(key: "media.elapsed")
         stopLyricTransitionBurst()
         refreshLyricsForCurrentTrack()
         _ = syncActiveLyricIndex(elapsed: currentPlaybackElapsed(), animate: false)
@@ -679,26 +751,40 @@ final class CockpitView: NSView {
                 }
             }
 
+            let curElapsedSec = Int(max(0, self.currentPlaybackElapsed()))
+            let secondTicked = (curElapsedSec != self.lastRenderedMediaSecond)
+            if secondTicked {
+                self.lastRenderedMediaSecond = curElapsedSec
+            }
+
             if self.mediaMarqueeTickCount % fullRedrawEvery == 0 {
                 self.needsDisplay = true
             } else if wordAnim || metaMarquee || lineMarquee {
                 let r = self.mediaOverlayRects(for: self.bounds)
-                if metaMarquee && (lineMarquee || wordAnim) && r.lyrics.width > 0 {
-                    // Refresh title marquee every other 60 FPS frame (=30 FPS) while lyrics stay silky 60 FPS
-                    if !wordAnim || self.mediaMarqueeTickCount % 2 == 0 {
-                        self.setNeedsDisplay(r.meta.union(r.lyrics))
-                    } else {
-                        self.setNeedsDisplay(r.lyrics)
-                    }
-                } else if metaMarquee {
-                    self.setNeedsDisplay(r.meta)
-                } else if r.lyrics.width > 0 {
-                    self.setNeedsDisplay(r.lyrics)
+                var dirty = NSRect.zero
+                if metaMarquee && (!wordAnim || self.mediaMarqueeTickCount % 2 == 0) {
+                    dirty = dirty.isEmpty ? r.meta : dirty.union(r.meta)
                 }
-            } else if lyricChanged {
+                if (lineMarquee || wordAnim) && r.lyrics.width > 0 {
+                    dirty = dirty.isEmpty ? r.lyrics : dirty.union(r.lyrics)
+                }
+                if secondTicked {
+                    dirty = dirty.isEmpty ? r.scrubberHit : dirty.union(r.scrubberHit)
+                }
+                if !dirty.isEmpty {
+                    self.setNeedsDisplay(dirty)
+                }
+            } else if lyricChanged || secondTicked {
                 let r = self.mediaOverlayRects(for: self.bounds)
-                if r.lyrics.width > 0 {
-                    self.setNeedsDisplay(r.lyrics)
+                var dirty = NSRect.zero
+                if lyricChanged && r.lyrics.width > 0 {
+                    dirty = r.lyrics
+                }
+                if secondTicked {
+                    dirty = dirty.isEmpty ? r.scrubberHit : dirty.union(r.scrubberHit)
+                }
+                if !dirty.isEmpty {
+                    self.setNeedsDisplay(dirty)
                 }
             }
         }
@@ -1476,6 +1562,8 @@ final class CockpitView: NSView {
         flashAnimTimer = nil
         cancelSliderSyncAndEase()
         inspectorTickCount = 0
+        stopNumericRollBurst()
+        numericRoller.resetPrefix("inspector.")
         activeHUD = .inspector(kind)
         configureMascotTimer()
         needsDisplay = true
@@ -1701,9 +1789,9 @@ final class CockpitView: NSView {
             cpuColor = NSColor(calibratedRed: 0.24, green: 0.82, blue: 0.98, alpha: 1.0)
         }
 
-        // Top-left: "CPU" + Percentage
+        // Top-left: "CPU" + Rolling Percentage
         drawText("CPU", at: NSPoint(x: rect.minX + padX, y: 17), size: 9, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        drawText(String(format: "%2.0f%%", metrics.cpuTotal), at: NSPoint(x: rect.minX + padX + 24, y: 16), size: 11, weight: .bold, color: cpuColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "home.cpu", text: String(format: "%2.0f%%", metrics.cpuTotal), anchorX: rect.minX + padX + 24, y: 16, alignment: .left, size: 11, weight: .bold, color: cpuColor)
 
         // Right-side per-core bars (8 cores on M2: 4 E-cores cyan, 4 P-cores orange/amber)
         let coreCount = max(1, metrics.coreLoads.count)
@@ -1752,7 +1840,7 @@ final class CockpitView: NSView {
         let memColor = usedRatio > 0.85
             ? NSColor(calibratedRed: 1.0, green: 0.36, blue: 0.34, alpha: 1.0)
             : (usedRatio > 0.70 ? NSColor(calibratedRed: 0.99, green: 0.74, blue: 0.24, alpha: 1.0) : NSColor.white)
-        drawText(memStr, at: NSPoint(x: rect.minX + padX + 25, y: 16), size: 10.5, weight: .semibold, color: memColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "home.ram", text: memStr, anchorX: rect.minX + padX + 25, y: 16, alignment: .left, size: 10.5, weight: .semibold, color: memColor)
 
         // Swap badge on top-right if actively swapping (>= 0.1 GB)
         if metrics.swapUsedGB >= 0.1 {
@@ -1838,7 +1926,7 @@ final class CockpitView: NSView {
             // Left Half: Compact M2 Temp + Fan RPM + Dual Micro-Bars
             let padX: CGFloat = 6.0
             let innerW = max(24, leftRect.width - padX * 2)
-            drawText(tempStr, at: NSPoint(x: leftRect.minX + padX, y: 16.0), size: 10.5, weight: .bold, color: tempColor, mono: true)
+            drawRollingNumeric(ctx: ctx, key: "home.temp", text: tempStr, anchorX: leftRect.minX + padX, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: tempColor)
 
             let compactFan: String
             if !metrics.fanAvailable {
@@ -1866,7 +1954,7 @@ final class CockpitView: NSView {
         let innerW = rect.width - padX * 2
 
         drawText("M2", at: NSPoint(x: rect.minX + padX, y: 17), size: 9, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        drawText(tempStr, at: NSPoint(x: rect.minX + padX + 20, y: 16), size: 11, weight: .bold, color: tempColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "home.temp", text: tempStr, anchorX: rect.minX + padX + 20, y: 16, alignment: .left, size: 11, weight: .bold, color: tempColor)
 
         let fanStr: String
         if metrics.fanAvailable {
@@ -1916,13 +2004,13 @@ final class CockpitView: NSView {
 
         // Row 1: System Draw (SYS 14.4W) + Battery %
         drawText("SYS", at: NSPoint(x: rect.minX + padX, y: 17), size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        drawText(String(format: "%.1fW", sysWatts), at: NSPoint(x: rect.minX + padX + 24, y: 16), size: 10, weight: .bold, color: sysColor, mono: true)
-        drawTextRight("\(metrics.batteryPercent)%", rightX: rect.maxX - padX, y: 16, size: 9.5, weight: .semibold, color: battColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "home.power.sys", text: String(format: "%.1fW", sysWatts), anchorX: rect.minX + padX + 24, y: 16, alignment: .left, size: 10, weight: .bold, color: sysColor)
+        drawRollingNumeric(ctx: ctx, key: "home.power.batt", text: "\(metrics.batteryPercent)%", anchorX: rect.maxX - padX, y: 16, alignment: .right, size: 9.5, weight: .semibold, color: battColor)
 
         // Row 2: Charger Power In (⚡IN 38.2W) + Compact Battery Bar
         let inTag = metrics.isPluggedIn ? "⚡IN" : "IN"
         drawText(inTag, at: NSPoint(x: rect.minX + padX, y: 4.5), size: 8.5, weight: .semibold, color: metrics.isPluggedIn ? inColor.withAlphaComponent(0.85) : NSColor(calibratedWhite: 0.42, alpha: 1.0))
-        drawText(String(format: "%.1fW", inWatts), at: NSPoint(x: rect.minX + padX + 24, y: 3.5), size: 10, weight: .bold, color: inColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "home.power.in", text: String(format: "%.1fW", inWatts), anchorX: rect.minX + padX + 24, y: 3.5, alignment: .left, size: 10, weight: .bold, color: inColor)
 
         // Right-aligned mini battery bar (or time remaining on battery)
         let barStart = rect.minX + padX + 68
@@ -1992,7 +2080,7 @@ final class CockpitView: NSView {
 
         let centerX = rect.midX
         let timeStr = Self.timeFormatter.string(from: metrics.timestamp)
-        drawTextCentered(timeStr, centerX: centerX, y: 13.5, size: 11.5, weight: .semibold, color: .white, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "home.clock", text: timeStr, anchorX: centerX, y: 13.5, alignment: .center, size: 11.5, weight: .semibold, color: .white)
 
         if metrics.keepAwakeActive {
             drawTextCentered("☕ AWAKE", centerX: centerX, y: 3.0, size: 7.5, weight: .bold, color: NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: 1.0))
@@ -2329,7 +2417,7 @@ final class CockpitView: NSView {
 
         // Zone 1: Overall Load + User/Sys Split + 1m Load Avg
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
-        drawText(String(format: "%.0f%%", metrics.cpuTotal), at: NSPoint(x: z1.minX, y: 15.5), size: 12, weight: .bold, color: accent, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "inspector.cpu", text: String(format: "%.0f%%", metrics.cpuTotal), anchorX: z1.minX, y: 15.5, alignment: .left, size: 12, weight: .bold, color: accent)
         let usrSys = String(format: "U%.0f S%.0f", metrics.cpuUser, metrics.cpuSystem)
         drawTextRight(usrSys, rightX: z1.maxX, y: 17.0, size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.72, alpha: 1.0), mono: true)
 
@@ -2432,9 +2520,9 @@ final class CockpitView: NSView {
         // Zone 1: Used / Total + 4-Segment Bar
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
         let pct = metrics.memTotalGB > 0 ? (metrics.memUsedGB / metrics.memTotalGB) * 100.0 : 0
-        drawText(String(format: "%.1f", metrics.memUsedGB), at: NSPoint(x: z1.minX, y: 15.5), size: 11.5, weight: .bold, color: green, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "inspector.ram.gb", text: String(format: "%.1f", metrics.memUsedGB), anchorX: z1.minX, y: 15.5, alignment: .left, size: 11.5, weight: .bold, color: green)
         drawText(String(format: "/%.0fG", metrics.memTotalGB), at: NSPoint(x: z1.minX + 33, y: 16.5), size: 9.0, weight: .medium, color: NSColor(calibratedWhite: 0.54, alpha: 1.0), mono: true)
-        drawTextRight(String(format: "%.0f%%", pct), rightX: z1.maxX, y: 16.0, size: 10.0, weight: .bold, color: pct >= 85 ? coral : NSColor(calibratedWhite: 0.88, alpha: 1.0), mono: true)
+        drawRollingNumeric(ctx: ctx, key: "inspector.ram.pct", text: String(format: "%.0f%%", pct), anchorX: z1.maxX, y: 16.0, alignment: .right, size: 10.0, weight: .bold, color: pct >= 85 ? coral : NSColor(calibratedWhite: 0.88, alpha: 1.0))
 
         let barRect = CGRect(x: z1.minX, y: 5.5, width: z1.width, height: 6.5)
         let barPath = CGPath(roundedRect: barRect, cornerWidth: 3.25, cornerHeight: 3.25, transform: nil)
@@ -2518,7 +2606,7 @@ final class CockpitView: NSView {
         // Zone 1: Avg & Peak + Thermal State
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
         let avgStr = metrics.socTempC > 0 ? String(format: "%.0f°C", metrics.socTempC) : "--°C"
-        drawText(avgStr, at: NSPoint(x: z1.minX, y: 15.5), size: 12, weight: .bold, color: accent, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "inspector.temp", text: avgStr, anchorX: z1.minX, y: 15.5, alignment: .left, size: 12, weight: .bold, color: accent)
         if metrics.socPeakTempC > 0 {
             drawTextRight(String(format: "PK %.0f°", metrics.socPeakTempC), rightX: z1.maxX, y: 16.5, size: 9.0, weight: .semibold, color: tempColor(for: metrics.socPeakTempC), mono: true)
         }
@@ -2616,9 +2704,9 @@ final class CockpitView: NSView {
         // Zone 1: Live Power Flow (SYS / IN / BATT / PD)
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
         drawText("SYS", at: NSPoint(x: z1.minX, y: 17.0), size: 8.2, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        drawText(String(format: "%.1fW", metrics.powerWatts), at: NSPoint(x: z1.minX + 24, y: 16.0), size: 10.5, weight: .bold, color: sysColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "inspector.power.sys", text: String(format: "%.1fW", metrics.powerWatts), anchorX: z1.minX + 24, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: sysColor)
         let inColor = metrics.isPluggedIn ? green : NSColor(calibratedWhite: 0.42, alpha: 1.0)
-        drawTextRight(String(format: "%@ %.1fW", metrics.isPluggedIn ? "⚡IN" : "IN", metrics.chargerInWatts), rightX: z1.maxX, y: 16.0, size: 9.5, weight: .bold, color: inColor, mono: true)
+        drawRollingNumeric(ctx: ctx, key: "inspector.power.in", text: String(format: "%@ %.1fW", metrics.isPluggedIn ? "⚡IN" : "IN", metrics.chargerInWatts), anchorX: z1.maxX, y: 16.0, alignment: .right, size: 9.5, weight: .bold, color: inColor)
 
         let battFlowColor = metrics.batteryNetWatts >= 0.1 ? green : (metrics.batteryNetWatts <= -0.1 ? amber : NSColor(calibratedWhite: 0.55, alpha: 1.0))
         drawText(String(format: "BATT %+.1fW", metrics.batteryNetWatts), at: NSPoint(x: z1.minX, y: 4.0), size: 8.8, weight: .semibold, color: battFlowColor, mono: true)
@@ -3106,8 +3194,19 @@ final class CockpitView: NSView {
                 : mediaState.interpolatedElapsed()
             let frac = CGFloat(min(1.0, max(0.0, curElapsed / mediaState.duration)))
 
-            // Elapsed & Duration labels
-            drawTextRight(formatMediaTime(curElapsed), rightX: r.scrubberTrack.minX - 6, y: 9.5, size: 9.5, weight: .semibold, color: isScrubbingMedia ? accent : NSColor(calibratedWhite: 0.78, alpha: 1.0), mono: true)
+            // Elapsed (60 FPS rolling odometer transition) & Duration labels
+            drawRollingNumeric(
+                ctx: ctx,
+                key: "media.elapsed",
+                text: formatMediaTime(curElapsed),
+                anchorX: r.scrubberTrack.minX - 6,
+                y: 9.5,
+                alignment: .right,
+                size: 9.5,
+                weight: .semibold,
+                color: isScrubbingMedia ? accent : NSColor(calibratedWhite: 0.78, alpha: 1.0),
+                animate: !isScrubbingMedia
+            )
             drawText(formatMediaTime(mediaState.duration), at: NSPoint(x: r.scrubberTrack.maxX + 6, y: 9.5), size: 9.5, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
 
             // Track + Filled Progress (Apple Touch Bar style progress scrubber)
@@ -4071,13 +4170,17 @@ final class CockpitView: NSView {
         view.previousLyricText = nil
         saveFramed("media-overlay-lyrics.png")
 
-        // Mid-transition frame (~68% through Apple-style fade out -> fade in glide)
+        // Mid-transition frame (~68% through Apple-style fade out -> fade in glide + rolling odometer 0:43 -> 0:44)
         let midT = CFAbsoluteTimeGetCurrent()
         view.previewTimeOverride = midT
+        view.mediaState.elapsed = 44.0
+        view.mediaState.fetchedAt = Date()
+        view.numericRoller.seedPreviewRoll(key: "media.elapsed", from: "0:43", to: "0:44", progress: 0.32, now: midT)
         view.previousLyricText = "Waitin‘ in a car"
         view.lyricTransitionStart = midT - (Self.lyricTransitionDuration * 0.68)
         view.activeLyricLineChangedAt = view.lyricTransitionStart
         saveFramed("media-overlay-lyrics-transition.png")
+        view.numericRoller.reset(key: "media.elapsed")
         view.previewTimeOverride = nil
         view.previousLyricText = nil
         view.lyricTransitionStart = 0
