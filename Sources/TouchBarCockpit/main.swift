@@ -13,6 +13,41 @@ if let flashIdx = CommandLine.arguments.firstIndex(of: "--flash") {
     exit(0)
 }
 
+// Fast-path CLI trigger: `TouchBarCockpit --cmd-done <ok|fail> <duration> [commandName]`
+// Flashes emerald (success) or coral (failure) when a long-running build or shell command finishes.
+if let cmdIdx = CommandLine.arguments.firstIndex(of: "--cmd-done") {
+    let status = (cmdIdx + 1 < CommandLine.arguments.count) ? CommandLine.arguments[cmdIdx + 1].lowercased() : "ok"
+    let okFlag = (status == "ok" || status == "0" || status == "true" || status == "success") ? "ok" : "fail"
+    let duration = (cmdIdx + 2 < CommandLine.arguments.count) ? CommandLine.arguments[cmdIdx + 2] : ""
+    let cmdName: String
+    if cmdIdx + 3 < CommandLine.arguments.count {
+        cmdName = CommandLine.arguments[(cmdIdx + 3)...].joined(separator: " ")
+    } else {
+        cmdName = "Command"
+    }
+    let cleanDur = duration.replacingOccurrences(of: "|", with: " ")
+    let cleanCmd = cmdName.replacingOccurrences(of: "|", with: " ")
+    DistributedNotificationCenter.default().postNotificationName(
+        Notification.Name("com.mebin.touchbarcockpit.cmdDone"),
+        object: "\(okFlag)|\(cleanDur)|\(cleanCmd)",
+        userInfo: nil,
+        deliverImmediately: true
+    )
+    exit(0)
+}
+
+// Fast-path CLI trigger: `TouchBarCockpit --airpods-toast`
+// Shows the live 60 FPS rotating AirPods Pro 2 battery toast for the currently connected AirPods.
+if CommandLine.arguments.contains("--airpods-toast") {
+    DistributedNotificationCenter.default().postNotificationName(
+        Notification.Name("com.mebin.touchbarcockpit.airpodsToast"),
+        object: nil,
+        userInfo: nil,
+        deliverImmediately: true
+    )
+    exit(0)
+}
+
 // Utility CLI to render crisp 2x Retina preview screenshots for documentation
 if let shotIdx = CommandLine.arguments.firstIndex(of: "--render-screenshots") {
     let dir = (shotIdx + 1 < CommandLine.arguments.count) ? CommandLine.arguments[shotIdx + 1] : "docs/screenshots"

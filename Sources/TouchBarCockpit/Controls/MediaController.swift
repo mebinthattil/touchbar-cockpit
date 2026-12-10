@@ -14,6 +14,7 @@ struct NowPlayingState {
     var source: Source = .universal
     var title: String = "No Active Media"
     var artist: String = ""
+    var allArtists: String = ""
     var album: String = ""
     var duration: Double = 0
     var elapsed: Double = 0
@@ -50,6 +51,8 @@ final class MediaController {
     private var cachedArtworkKey: String = ""
     private var cachedArtworkImage: NSImage? = nil
     private var artworkFetchInFlightKey: String? = nil
+    private var cachedAllArtistsByTrackID: [String: String] = [:]
+    private var artistsFetchInFlightID: String? = nil
     private var appIconCache: [String: NSImage] = [:]
     private var compiledScriptCache: [String: NSAppleScript] = [:]
 
@@ -94,6 +97,7 @@ final class MediaController {
         let title = info["Name"] as? String ?? ""
         let artist = info["Artist"] as? String ?? ""
         let album = info["Album"] as? String ?? ""
+        let trackID = info["Track ID"] as? String ?? ""
         // Spotify broadcasts Duration in seconds (only convert if unexpectedly in ms > 24h)
         let rawDur = (info["Duration"] as? NSNumber)?.doubleValue ?? 0
         let dur = rawDur > 86400 ? (rawDur / 1000.0) : rawDur
@@ -108,10 +112,12 @@ final class MediaController {
             }
             let cacheKey = "spotify|\(title)|\(artist)"
             let existingArt = (self.cachedArtworkKey == cacheKey) ? self.cachedArtworkImage : nil
+            let allArtists = self.resolveAllArtists(spotifyTrackURI: trackID, cacheKey: cacheKey)
             let state = NowPlayingState(
                 source: .spotify,
                 title: title,
                 artist: artist,
+                allArtists: allArtists,
                 album: album,
                 duration: dur,
                 elapsed: pos,
@@ -698,7 +704,11 @@ final class MediaController {
                 try
                     set tArt to artwork url of current track
                 end try
-                return pState & "|||" & tName & "|||" & tArtist & "|||" & (tDur as string) & "|||" & (tPos as string) & "|||" & tArt & "|||" & tAlbum
+                set tID to ""
+                try
+                    set tID to id of current track
+                end try
+                return pState & "|||" & tName & "|||" & tArtist & "|||" & (tDur as string) & "|||" & (tPos as string) & "|||" & tArt & "|||" & tAlbum & "|||" & tID
             on error
                 return "NONE"
             end try
@@ -713,12 +723,15 @@ final class MediaController {
         let artist = parts[2]
         let artURL = parts.count >= 6 ? parts[5] : ""
         let album = parts.count >= 7 ? parts[6] : ""
+        let trackURI = parts.count >= 8 ? parts[7] : ""
         let cacheKey = "spotify|\(title)|\(artist)"
         let art = resolveArtwork(cacheKey: cacheKey, spotifyURL: artURL, isMusic: false)
+        let allArtists = resolveAllArtists(spotifyTrackURI: trackURI, cacheKey: cacheKey)
         return NowPlayingState(
             source: .spotify,
             title: title,
             artist: artist,
+            allArtists: allArtists,
             album: album,
             duration: dur,
             elapsed: pos,
@@ -729,6 +742,79 @@ final class MediaController {
             appBundleID: "com.spotify.client",
             fetchedAt: Date()
         )
+    }
+
+    /// Spotify's AppleScript & DistributedNotification only expose the primary artist.
+    /// Fetches all collaborating artists once per track ID from Spotify's public embed metadata (zero auth, cached in memory).
+    private func resolveAllArtists(spotifyTrackURI: String, cacheKey: String) -> String {
+        let prefix = "spotify:track:"
+        guard spotifyTrackURI.hasPrefix(prefix) else { return "" }
+        let trackID = String(spotifyTrackURI.dropFirst(prefix.count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trackID.isEmpty, trackID.allSatisfy({ $0.isLetter || $0.isNumber }) else { return "" }
+
+        if let cached = cachedAllArtistsByTrackID[trackID] {
+            return cached
+        }
+        guard artistsFetchInFlightID != trackID,
+              let url = URL(string: "https://open.spotify.com/embed/track/\(trackID)") else {
+            return ""
+        }
+
+        artistsFetchInFlightID = trackID
+        urlSession.dataTask(with: url) { [weak self] data, _, _ in
+            guard let self = self else { return }
+            var joined = ""
+            if let data = data, let html = String(data: data, encoding: .utf8) {
+                joined = Self.parseSpotifyEmbedArtists(html: html)
+            }
+            self.queue.async {
+                if self.artistsFetchInFlightID == trackID {
+                    self.artistsFetchInFlightID = nil
+                }
+                if self.cachedAllArtistsByTrackID.count >= 80 {
+                    self.cachedAllArtistsByTrackID.removeAll(keepingCapacity: true)
+                }
+                self.cachedAllArtistsByTrackID[trackID] = joined
+                guard !joined.isEmpty else { return }
+
+                let currentKey = "\(self.lastState.source.rawValue.lowercased())|\(self.lastState.title)|\(self.lastState.artist)"
+                if currentKey == cacheKey && self.lastState.allArtists != joined {
+                    self.lastState.allArtists = joined
+                    if var pushed = self.pushedStates["com.spotify.client"],
+                       "spotify|\(pushed.title)|\(pushed.artist)" == cacheKey {
+                        pushed.allArtists = joined
+                        self.pushedStates["com.spotify.client"] = pushed
+                    }
+                    let updated = self.lastState
+                    DispatchQueue.main.async {
+                        self.onStateUpdated?(updated)
+                    }
+                }
+            }
+        }.resume()
+        return ""
+    }
+
+    private static func parseSpotifyEmbedArtists(html: String) -> String {
+        let startMarker = "<script id=\"__NEXT_DATA__\" type=\"application/json\">"
+        guard let startRange = html.range(of: startMarker),
+              let endRange = html.range(of: "</script>", range: startRange.upperBound..<html.endIndex) else {
+            return ""
+        }
+        let jsonStr = String(html[startRange.upperBound..<endRange.lowerBound])
+        guard let data = jsonStr.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let props = root["props"] as? [String: Any],
+              let pageProps = props["pageProps"] as? [String: Any],
+              let state = pageProps["state"] as? [String: Any],
+              let stateData = state["data"] as? [String: Any],
+              let entity = stateData["entity"] as? [String: Any],
+              let artists = entity["artists"] as? [[String: Any]] else {
+            return ""
+        }
+        let names = artists.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+        return names.joined(separator: ", ")
     }
 
     private func fetchSpotifyArtworkAsync(cacheKey: String) {

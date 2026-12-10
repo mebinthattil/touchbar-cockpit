@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import CPrivateAPIs
 
 final class CockpitView: NSView {
@@ -18,15 +19,46 @@ final class CockpitView: NSView {
         case none
         case volume(value: Float, muted: Bool)
         case brightness(value: Float)
+        case keyboardBrightness(value: Float)
         case infoToast(title: String, detail: String, accent: NSColor)
+        case airpodsToast(name: String, battery: BluetoothBatteryInfo?, startTime: CFAbsoluteTime)
         case inspector(InspectorKind)
         case media
         case agentFlash(agent: String, startTime: CFAbsoluteTime)
+        case commandFlash(ok: Bool, command: String, duration: String, startTime: CFAbsoluteTime)
+    }
+
+    private enum SliderKind {
+        case volume
+        case brightness
+        case keyboardBrightness
+    }
+
+    private enum HUDReturnTarget {
+        case home
+        case media(pinned: Bool)
+        case inspector(InspectorKind)
     }
 
     private var activeHUD: ActiveHUD = .none
+    private var sliderReturnTarget: HUDReturnTarget = .home
     private var hudDismissTimer: Timer?
     private var flashAnimTimer: Timer?
+
+    // 60 FPS Hero-Morph View Transition (Home Panel <-> Expanded Inspector / Media Overlay)
+    private struct HUDMorphTransition {
+        let homeImage: CGImage
+        let expandedImage: CGImage
+        let originRect: CGRect
+        let accent: NSColor
+        let opening: Bool
+        let startTime: CFAbsoluteTime
+        let duration: TimeInterval
+    }
+    private var hudTransition: HUDMorphTransition? = nil
+    private var hudTransitionTimer: Timer? = nil
+    private var lastExpandedOriginRect: NSRect = .zero
+    private var lastExpandedAccent: NSColor = NSColor(calibratedRed: 0.24, green: 0.82, blue: 0.98, alpha: 1.0)
 
     // MARK: - Expanded Inspector State
     private var topCPUProcesses: [(name: String, pct: Double)] = []
@@ -75,12 +107,42 @@ final class CockpitView: NSView {
     private var lyricCameraLastTime: CFAbsoluteTime = 0
     private var lastRenderedMediaSecond: Int = -1
 
+    // Album-Art Dynamic Color Theming (sampled once per track, smoothly crossfaded on track change)
+    private static let defaultMediaAccent = NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.56, alpha: 1.0)
+    private var mediaAccentFrom: NSColor = defaultMediaAccent
+    private var mediaAccentTarget: NSColor = defaultMediaAccent
+    private var mediaAccentAnimStart: CFAbsoluteTime = 0
+    private var mediaAccentTimer: Timer?
+    private var mediaAccentArtKey: String = ""
+    private var mediaAccentHadArt: Bool = false
+
+    // Spotify-iOS Meta Swipe & Interactive Lyrics State
+    private var metaSwipeOffsetX: CGFloat = 0
+    private var metaSwipeArmedDir: Int = 0 // -1 = next (swiped left), +1 = prev (swiped right)
+    private var lyricOffsetsByTrack: [String: Double] = [:]
+    private var lyricNudgeHoldWorkItem: DispatchWorkItem?
+    private var isNudgingLyricsSync: Bool = false
+    private var lyricsSwipeHint: Int = 0 // -1 = prev line, +1 = next line
+
+    // Connected AirPods Battery State (splits Network panel 70/30 ONLY while AirPods are connected)
+    private var connectedAirPodsName: String? = nil
+    private var connectedAirPodsBattery: BluetoothBatteryInfo? = nil
+
+    // 60 FPS Rotating AirPods Pro 2 Toast Sprite Sheet (loaded lazily ONLY during toast, released on dismiss = 0 idle RAM)
+    private var airpodsSpriteSheet: CGImage? = nil
+    private var airpodsAnimTimer: Timer? = nil
+    private static let airpodsSheetCols = 18
+    private static let airpodsSheetRows = 20
+    private static let airpodsTotalFrames = 360
+    private static let airpodsFrameW = 112
+    private static let airpodsFrameH = 56
+
     // 60 FPS SwiftUI-style `.contentTransition(.numericText())` Odometer Digit Roller
     private let numericRoller = NumericTextRoller()
     private var numericRollTimer: Timer?
 
     private enum MediaButton {
-        case prev, playPause, next, skipBack, skipFwd, close
+        case playPause, skipBack, skipFwd, close
     }
 
     // MARK: - Multi-Touch Gesture State
@@ -100,10 +162,14 @@ final class CockpitView: NSView {
         case mediaButtonTap(button: MediaButton)
         case mediaScrubbing
         case mediaJogScrubbing(startX: CGFloat, lastStep: Int)
+        case mediaMetaSwipe(startX: CGFloat, currentDX: CGFloat)
+        case mediaLyricsInteract(startX: CGFloat, startTime: TimeInterval, isNudgeMode: Bool, startOffset: Double, currentDX: CGFloat)
         case twoFingerPending(startX: CGFloat, startTime: TimeInterval, startVolume: Float)
+        case threeFingerPending(startX: CGFloat, startTime: TimeInterval, startBrightness: Float)
         case volumeSlide(SliderTrackState)
         case brightnessSlide(SliderTrackState)
-        case sliderDismissTap(startX: CGFloat, isVolume: Bool, initialValue: Float)
+        case keyboardBrightnessSlide(SliderTrackState)
+        case sliderDismissTap(startX: CGFloat, kind: SliderKind, initialValue: Float)
     }
 
     private var gestureMode: GestureMode = .idle
@@ -115,6 +181,14 @@ final class CockpitView: NSView {
     // Live Audio Waveform State (Dynamic Island style in Clock slot)
     private var waveformBands: [Float] = Array(repeating: 0, count: AudioSpectrumTap.bandCount)
     private var isAudioPlaying: Bool = false
+
+    // Home Slot Track-Change Album Cover Flash (shows new song's album art for ~2.8s, then crossfades back to waveform)
+    private var homeArtFlashImage: NSImage? = nil
+    private var homeArtFlashStart: CFAbsoluteTime = 0
+    private var homeArtFlashTimer: Timer? = nil
+    private var pendingHomeArtTrackKey: String? = nil
+    private var lastObservedMediaTrackKey: String = ""
+    private static let homeArtFlashDuration: TimeInterval = 2.8
 
     // Persistent Coding Agent Waiting Banner (replaces M2 Thermal slot after 3s amber flash until terminal focused)
     private var waitingAgentName: String? = nil
@@ -258,9 +332,21 @@ final class CockpitView: NSView {
         let stateChanged = (self.isAudioPlaying != isActive)
         self.waveformBands = bands
         self.isAudioPlaying = isActive
+        // If audio just started playing on home screen and we don't have current track metadata/art yet, fetch once
+        if stateChanged && isActive && mediaState.artwork == nil {
+            MediaController.shared.fetchNowPlaying { [weak self] state in
+                self?.applyExternalMediaState(state)
+            }
+        }
         // Fast-path: only dirty the tiny 85x30pt waveform slot when cockpit is visible!
         if case .none = activeHUD {
-            setNeedsDisplay(panelRects(for: bounds).clock)
+            let inSteadyArtHold = (homeArtFlashImage != nil && homeArtFlashStart > 0 && {
+                let dt = CFAbsoluteTimeGetCurrent() - homeArtFlashStart
+                return dt > 0.36 && dt < (Self.homeArtFlashDuration - 0.45)
+            }())
+            if !inSteadyArtHold {
+                setNeedsDisplay(panelRects(for: bounds).clock)
+            }
         } else if case .media = activeHUD, stateChanged {
             // Immediately reflect on-screen play/pause in the Media Overlay!
             if mediaState.source == .universal {
@@ -302,6 +388,7 @@ final class CockpitView: NSView {
         isMascotAnimationAllowed = allowed
         if !allowed {
             stopNumericRollBurst()
+            cancelHUDTransition()
         }
         configureMascotTimer()
     }
@@ -417,10 +504,152 @@ final class CockpitView: NSView {
         mascotAnimTimer = timer
     }
 
+    func updateConnectedAirPods(name: String?, battery: BluetoothBatteryInfo?) {
+        connectedAirPodsName = name
+        connectedAirPodsBattery = battery
+        if case .none = activeHUD {
+            setNeedsDisplay(panelRects(for: bounds).network)
+        }
+    }
+
+    /// Shows a sleek iOS-style 60 FPS rotating AirPods Pro 2 battery toast, restoring pinned Media/Inspector afterward.
+    func showAirPodsBatteryToast(deviceName: String, battery: BluetoothBatteryInfo?, duration: TimeInterval = 5.2) {
+        if case .volumeSlide = gestureMode { return }
+        if case .brightnessSlide = gestureMode { return }
+        if case .keyboardBrightnessSlide = gestureMode { return }
+        if case .mediaScrubbing = gestureMode { return }
+
+        let wasMediaPinned: Bool = {
+            if case .media = activeHUD, isMediaOverlayPinned { return true }
+            return false
+        }()
+        let previousInspector: InspectorKind? = {
+            if case .inspector(let kind) = activeHUD { return kind }
+            return nil
+        }()
+
+        hudDismissTimer?.invalidate()
+        cancelHUDTransition()
+        mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        flashAnimTimer?.invalidate()
+        flashAnimTimer = nil
+        airpodsAnimTimer?.invalidate()
+        airpodsAnimTimer = nil
+
+        if airpodsSpriteSheet == nil {
+            airpodsSpriteSheet = Self.loadAirPodsSpriteSheet()
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        activeHUD = .airpodsToast(name: deviceName, battery: battery, startTime: start)
+        configureMascotTimer()
+        needsDisplay = true
+
+        // 60 FPS partial-rect animation timer (only dirties the 56x28pt rotating AirPods slot!)
+        let animTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self, case .airpodsToast(let n, let b, let t0) = self.activeHUD else {
+                t.invalidate()
+                self?.airpodsAnimTimer = nil
+                return
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            if elapsed < 0.25 || elapsed > (duration - 0.35) {
+                // Full card during entrance/exit fade
+                self.needsDisplay = true
+            } else {
+                // Fast-path: dirty ONLY the rotating AirPods slot inside the centered card!
+                let cardRect = self.airPodsToastCardRect(name: n, battery: b)
+                let animRect = NSRect(x: cardRect.minX + 10, y: 1, width: 60, height: self.bounds.height - 2)
+                self.setNeedsDisplay(animRect)
+            }
+        }
+        animTimer.tolerance = 0.002
+        RunLoop.main.add(animTimer, forMode: .common)
+        airpodsAnimTimer = animTimer
+
+        let dismissTimer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.airpodsAnimTimer?.invalidate()
+            self.airpodsAnimTimer = nil
+            self.airpodsSpriteSheet = nil
+            if wasMediaPinned {
+                self.activeHUD = .media
+                self.isMediaOverlayPinned = true
+                self.configureMediaTickTimer(force: true)
+                self.needsDisplay = true
+            } else if let kind = previousInspector {
+                self.openInspector(kind, animated: false)
+            } else {
+                self.dismissActiveHUD()
+            }
+        }
+        RunLoop.main.add(dismissTimer, forMode: .common)
+        hudDismissTimer = dismissTimer
+    }
+
+    private static func loadAirPodsSpriteSheet() -> CGImage? {
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.url(forResource: "airpods_pro_2_sheet", withExtension: "png") {
+            candidates.append(resURL)
+        }
+        let cwdURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/airpods_pro_2_sheet.png")
+        candidates.append(cwdURL)
+        if let execURL = Bundle.main.executableURL {
+            // Check ../../../Resources when running from build/TouchBarCockpit.app/Contents/MacOS/
+            let rel = execURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Resources/airpods_pro_2_sheet.png")
+            candidates.append(rel)
+        }
+        for url in candidates {
+            if FileManager.default.fileExists(atPath: url.path),
+               let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let img = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                return img
+            }
+        }
+        return nil
+    }
+
     func showTransientToast(title: String, detail: String, accent: NSColor = .systemCyan, duration: TimeInterval = 3.0) {
+        let wasMediaPinned: Bool = {
+            if case .media = activeHUD, isMediaOverlayPinned { return true }
+            return false
+        }()
+        let previousInspector: InspectorKind? = {
+            if case .inspector(let kind) = activeHUD { return kind }
+            return nil
+        }()
+
+        mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
         activeHUD = .infoToast(title: title, detail: detail, accent: accent)
         configureMascotTimer()
-        scheduleHUDDismiss(after: duration)
+        hudDismissTimer?.invalidate()
+        let timer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            if wasMediaPinned {
+                self.activeHUD = .media
+                self.isMediaOverlayPinned = true
+                self.configureMediaTickTimer(force: true)
+                self.needsDisplay = true
+            } else if let kind = previousInspector {
+                self.openInspector(kind, animated: false)
+            } else {
+                self.dismissActiveHUD()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hudDismissTimer = timer
         needsDisplay = true
     }
 
@@ -432,6 +661,56 @@ final class CockpitView: NSView {
         }
         RunLoop.main.add(timer, forMode: .common)
         hudDismissTimer = timer
+    }
+
+    /// Captures the currently visible expanded view (Media Overlay or Inspector) before entering a
+    /// Volume / Display Brightness / Keyboard Backlight slider, preserving it across slider switches.
+    private func captureSliderReturnTargetIfNeeded() {
+        switch activeHUD {
+        case .media:
+            sliderReturnTarget = .media(pinned: isMediaOverlayPinned)
+        case .inspector(let kind):
+            sliderReturnTarget = .inspector(kind)
+        case .none:
+            sliderReturnTarget = .home
+        case .volume, .brightness, .keyboardBrightness:
+            break
+        default:
+            break
+        }
+    }
+
+    private func scheduleSliderDismiss(after seconds: TimeInterval) {
+        hudDismissTimer?.invalidate()
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+            self.dismissSliderHUD()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        hudDismissTimer = timer
+    }
+
+    private func dismissSliderHUD() {
+        let target = sliderReturnTarget
+        sliderReturnTarget = .home
+        cancelSliderSyncAndEase()
+        hudDismissTimer?.invalidate()
+        hudDismissTimer = nil
+        switch target {
+        case .home:
+            dismissActiveHUD()
+        case .media(let pinned):
+            activeHUD = .media
+            isMediaOverlayPinned = pinned
+            mediaPressedButton = nil
+            isScrubbingMedia = false
+            configureMascotTimer()
+            configureMediaTickTimer(force: true)
+            resetMediaAutoDismissIfNeeded()
+            needsDisplay = true
+        case .inspector(let kind):
+            openInspector(kind, animated: false)
+        }
     }
 
     private func cancelLongPress() {
@@ -446,7 +725,133 @@ final class CockpitView: NSView {
         sliderEaseTimer = nil
     }
 
-    private func dismissActiveHUD() {
+    private func cancelHUDTransition() {
+        hudTransitionTimer?.invalidate()
+        hudTransitionTimer = nil
+        hudTransition = nil
+    }
+
+    private func captureViewSnapshot(for hud: ActiveHUD) -> CGImage? {
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
+        let scale: CGFloat = 2.0
+        let w = Int(ceil(bounds.width * scale))
+        let h = Int(ceil(bounds.height * scale))
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: Self.rgbColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.scaleBy(x: scale, y: scale)
+        let savedHUD = activeHUD
+        let savedTransition = hudTransition
+        let savedPreview = previewTimeOverride
+        activeHUD = hud
+        hudTransition = nil
+        previewTimeOverride = CFAbsoluteTimeGetCurrent()
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        draw(bounds)
+        NSGraphicsContext.restoreGraphicsState()
+
+        activeHUD = savedHUD
+        hudTransition = savedTransition
+        previewTimeOverride = savedPreview
+        return ctx.makeImage()
+    }
+
+    private func startHUDMorphTransition(homeImage: CGImage, expandedImage: CGImage, originRect: CGRect, accent: NSColor, opening: Bool) {
+        guard isMascotAnimationAllowed, previewTimeOverride == nil else {
+            cancelHUDTransition()
+            needsDisplay = true
+            return
+        }
+        cancelHUDTransition()
+        let start = CFAbsoluteTimeGetCurrent()
+        let duration: TimeInterval = opening ? 0.28 : 0.27
+        hudTransition = HUDMorphTransition(
+            homeImage: homeImage,
+            expandedImage: expandedImage,
+            originRect: originRect,
+            accent: accent,
+            opening: opening,
+            startTime: start,
+            duration: duration
+        )
+        needsDisplay = true
+
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self, let tr = self.hudTransition else {
+                t.invalidate()
+                self?.hudTransitionTimer = nil
+                return
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - tr.startTime
+            if elapsed >= tr.duration {
+                t.invalidate()
+                self.hudTransitionTimer = nil
+                self.hudTransition = nil
+                self.needsDisplay = true
+            } else {
+                self.needsDisplay = true
+            }
+        }
+        timer.tolerance = 0.002
+        RunLoop.main.add(timer, forMode: .common)
+        hudTransitionTimer = timer
+    }
+
+    private func originAndAccent(for kind: InspectorKind) -> (rect: NSRect, accent: NSColor) {
+        let rects = panelRects(for: bounds)
+        switch kind {
+        case .cpu:
+            return (rects.cpu, NSColor(calibratedRed: 0.24, green: 0.82, blue: 0.98, alpha: 1.0))
+        case .ram:
+            return (rects.ram, NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0))
+        case .thermal:
+            if agentState.activeHarness != nil {
+                let halfW = floor(rects.thermal.width * 0.50)
+                return (NSRect(x: rects.thermal.minX, y: 0, width: halfW, height: bounds.height), NSColor(calibratedRed: 0.99, green: 0.65, blue: 0.22, alpha: 1.0))
+            }
+            return (rects.thermal, NSColor(calibratedRed: 0.99, green: 0.65, blue: 0.22, alpha: 1.0))
+        case .agent:
+            let col = agentState.activeHarness?.accentColor ?? NSColor(calibratedRed: 0.96, green: 0.56, blue: 0.24, alpha: 1.0)
+            return (mascotSlotRect(in: rects.thermal), col)
+        case .power:
+            return (rects.power, NSColor(calibratedRed: 0.24, green: 0.90, blue: 0.54, alpha: 1.0))
+        case .network:
+            if connectedAirPodsName != nil {
+                let w = floor(rects.network.width * 0.70)
+                return (NSRect(x: rects.network.minX, y: 0, width: w, height: bounds.height), NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0))
+            }
+            return (rects.network, NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0))
+        }
+    }
+
+    private func dismissActiveHUD(animated: Bool = false) {
+        let shouldAnimateCollapse: Bool
+        let prevHUD = activeHUD
+        if animated && isMascotAnimationAllowed && previewTimeOverride == nil {
+            switch prevHUD {
+            case .inspector, .media:
+                shouldAnimateCollapse = true
+            default:
+                shouldAnimateCollapse = false
+            }
+        } else {
+            shouldAnimateCollapse = false
+        }
+
+        let expandedSnap: CGImage? = shouldAnimateCollapse ? captureViewSnapshot(for: prevHUD) : nil
+        let originRect = lastExpandedOriginRect.width > 4 ? lastExpandedOriginRect : panelRects(for: bounds).clock
+        let accent = lastExpandedAccent
+
+        cancelHUDTransition()
         hudDismissTimer?.invalidate()
         hudDismissTimer = nil
         mediaTickTimer?.invalidate()
@@ -458,15 +863,38 @@ final class CockpitView: NSView {
         lyricTransitionStart = 0
         flashAnimTimer?.invalidate()
         flashAnimTimer = nil
+        airpodsAnimTimer?.invalidate()
+        airpodsAnimTimer = nil
+        airpodsSpriteSheet = nil
+        mediaAccentTimer?.invalidate()
+        mediaAccentTimer = nil
+        lyricNudgeHoldWorkItem?.cancel()
+        lyricNudgeHoldWorkItem = nil
         cancelSliderSyncAndEase()
         mediaPressedButton = nil
         isScrubbingMedia = false
+        metaSwipeOffsetX = 0
+        metaSwipeArmedDir = 0
+        isNudgingLyricsSync = false
+        lyricsSwipeHint = 0
         isMediaOverlayPinned = false
+        sliderReturnTarget = .home
         activeHUD = .none
         stopNumericRollBurst()
         numericRoller.resetPrefix("home.")
         configureMascotTimer()
-        needsDisplay = true
+
+        if let expSnap = expandedSnap, let homeSnap = captureViewSnapshot(for: .none) {
+            startHUDMorphTransition(
+                homeImage: homeSnap,
+                expandedImage: expSnap,
+                originRect: originRect,
+                accent: accent,
+                opening: false
+            )
+        } else {
+            needsDisplay = true
+        }
     }
 
     private func resetMediaAutoDismissIfNeeded() {
@@ -478,15 +906,20 @@ final class CockpitView: NSView {
         }
     }
 
-    /// Gently glows the entire Touch Bar warm amber for a full 3.2s when a coding agent finishes its turn,
-    /// then leaves a persistent amber "Agent Waiting" pill in the M2 Temp slot until a terminal is focused.
-    func triggerAgentFlash(agent: String) {
-        waitingAgentName = agent
+    /// Gently glows the entire Touch Bar warm amber for a full 3.2s when a coding agent finishes its turn.
+    /// Only persists the amber "Agent Waiting" pill in the M2 Temp slot when `persistBanner == true` (i.e. user is outside the terminal).
+    func triggerAgentFlash(agent: String, persistBanner: Bool = true) {
+        if persistBanner {
+            waitingAgentName = agent
+        }
 
         // Don't interrupt an active drag/gesture; still set the persistent badge in M2 Temp slot
         if case .volumeSlide = gestureMode { needsDisplay = true; return }
         if case .brightnessSlide = gestureMode { needsDisplay = true; return }
+        if case .keyboardBrightnessSlide = gestureMode { needsDisplay = true; return }
         if case .mediaScrubbing = gestureMode { needsDisplay = true; return }
+        if case .mediaMetaSwipe = gestureMode { needsDisplay = true; return }
+        if case .mediaLyricsInteract = gestureMode { needsDisplay = true; return }
 
         let wasMediaPinned = (isMediaOverlayPinned && {
             if case .media = activeHUD { return true }
@@ -498,6 +931,7 @@ final class CockpitView: NSView {
         }()
 
         hudDismissTimer?.invalidate()
+        cancelHUDTransition()
         mediaTickTimer?.invalidate()
         mediaTickTimer = nil
         mediaTickInterval = 0
@@ -529,7 +963,7 @@ final class CockpitView: NSView {
                     self.configureMediaTickTimer()
                     self.needsDisplay = true
                 } else if let kind = previousInspector {
-                    self.openInspector(kind)
+                    self.openInspector(kind, animated: false)
                 } else {
                     self.dismissActiveHUD()
                 }
@@ -549,6 +983,326 @@ final class CockpitView: NSView {
             dismissActiveHUD()
         } else {
             needsDisplay = true
+        }
+    }
+
+    /// Full-width OLED breathing flash when a long-running CLI build/test command completes (emerald = ok, coral = fail).
+    func triggerCommandFlash(ok: Bool, command: String, duration: String) {
+        if case .volumeSlide = gestureMode { return }
+        if case .brightnessSlide = gestureMode { return }
+        if case .keyboardBrightnessSlide = gestureMode { return }
+        if case .mediaScrubbing = gestureMode { return }
+        if case .mediaMetaSwipe = gestureMode { return }
+        if case .mediaLyricsInteract = gestureMode { return }
+
+        let wasMediaPinned = (isMediaOverlayPinned && {
+            if case .media = activeHUD { return true }
+            return false
+        }())
+        let previousInspector: InspectorKind? = {
+            if case .inspector(let kind) = activeHUD { return kind }
+            return nil
+        }()
+
+        hudDismissTimer?.invalidate()
+        cancelHUDTransition()
+        mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        previousLyricText = nil
+        lyricTransitionStart = 0
+        flashAnimTimer?.invalidate()
+
+        let start = CFAbsoluteTimeGetCurrent()
+        activeHUD = .commandFlash(ok: ok, command: command, duration: duration, startTime: start)
+        configureMascotTimer()
+        needsDisplay = true
+
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard case .commandFlash(_, _, _, let t0) = self.activeHUD else {
+                self.flashAnimTimer?.invalidate()
+                self.flashAnimTimer = nil
+                return
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            if elapsed >= 3.0 {
+                self.flashAnimTimer?.invalidate()
+                self.flashAnimTimer = nil
+                if wasMediaPinned {
+                    self.activeHUD = .media
+                    self.isMediaOverlayPinned = true
+                    self.configureMediaTickTimer(force: true)
+                    self.needsDisplay = true
+                } else if let kind = previousInspector {
+                    self.openInspector(kind, animated: false)
+                } else {
+                    self.dismissActiveHUD()
+                }
+            } else {
+                self.needsDisplay = true
+            }
+        }
+        timer.tolerance = 0.008
+        RunLoop.main.add(timer, forMode: .common)
+        flashAnimTimer = timer
+    }
+
+    // MARK: - Album-Art Dynamic Accent Color Theming
+    private func updateMediaAccentForCurrentTrack(animate: Bool) {
+        let key = "\(mediaState.title)|\(mediaState.artist)"
+        let hasArt = (mediaState.artwork != nil)
+        if key == mediaAccentArtKey && hasArt == mediaAccentHadArt {
+            return
+        }
+        mediaAccentArtKey = key
+        mediaAccentHadArt = hasArt
+
+        let nextAccent: NSColor
+        if let art = mediaState.artwork, let extracted = Self.extractVibrantAccentColor(from: art) {
+            nextAccent = extracted
+        } else {
+            nextAccent = Self.defaultMediaAccent
+        }
+
+        let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        let curColor = resolvedMediaAccent(at: now)
+        mediaAccentFrom = curColor
+        mediaAccentTarget = nextAccent
+
+        if !animate || previewTimeOverride != nil {
+            mediaAccentAnimStart = 0
+            mediaAccentTimer?.invalidate()
+            mediaAccentTimer = nil
+            return
+        }
+
+        mediaAccentAnimStart = now
+        mediaAccentTimer?.invalidate()
+        let duration: TimeInterval = 0.38
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
+            guard let self = self else {
+                t.invalidate()
+                return
+            }
+            let dt = CFAbsoluteTimeGetCurrent() - self.mediaAccentAnimStart
+            switch self.activeHUD {
+            case .media:
+                self.needsDisplay = true
+            case .none where self.isAudioPlaying:
+                self.setNeedsDisplay(self.panelRects(for: self.bounds).clock)
+            default:
+                t.invalidate()
+                self.mediaAccentTimer = nil
+                self.mediaAccentFrom = self.mediaAccentTarget
+                self.mediaAccentAnimStart = 0
+                return
+            }
+            if dt >= duration {
+                t.invalidate()
+                self.mediaAccentTimer = nil
+                self.mediaAccentFrom = self.mediaAccentTarget
+                self.mediaAccentAnimStart = 0
+            }
+        }
+        timer.tolerance = 0.006
+        RunLoop.main.add(timer, forMode: .common)
+        mediaAccentTimer = timer
+    }
+
+    private func triggerHomeAlbumArtFlash(image: NSImage) {
+        homeArtFlashImage = image
+        homeArtFlashStart = CFAbsoluteTimeGetCurrent()
+        homeArtFlashTimer?.invalidate()
+
+        let duration = Self.homeArtFlashDuration
+        let clockRect = panelRects(for: bounds).clock
+        if case .none = activeHUD {
+            setNeedsDisplay(clockRect)
+        }
+
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
+            guard let self = self else { t.invalidate(); return }
+            let elapsed = CFAbsoluteTimeGetCurrent() - self.homeArtFlashStart
+            if elapsed >= duration {
+                t.invalidate()
+                self.homeArtFlashTimer = nil
+                self.homeArtFlashImage = nil
+                self.homeArtFlashStart = 0
+                if case .none = self.activeHUD {
+                    self.setNeedsDisplay(self.panelRects(for: self.bounds).clock)
+                }
+                return
+            }
+            // Only redraw during smooth fade-in (0..0.35s) and fade-out (2.35..2.80s); hold phase is static!
+            if case .none = self.activeHUD, (elapsed <= 0.36 || elapsed >= (duration - 0.45)) {
+                self.setNeedsDisplay(self.panelRects(for: self.bounds).clock)
+            }
+        }
+        timer.tolerance = 0.008
+        RunLoop.main.add(timer, forMode: .common)
+        homeArtFlashTimer = timer
+    }
+
+    private func resolvedMediaAccent(at now: CFAbsoluteTime) -> NSColor {
+        guard mediaAccentAnimStart > 0 else { return mediaAccentTarget }
+        let p = min(1.0, max(0.0, (now - mediaAccentAnimStart) / 0.38))
+        if p >= 1.0 { return mediaAccentTarget }
+        let ease = CGFloat(p * p * (3.0 - 2.0 * p))
+        guard let c1 = mediaAccentFrom.usingColorSpace(.deviceRGB),
+              let c2 = mediaAccentTarget.usingColorSpace(.deviceRGB) else {
+            return mediaAccentTarget
+        }
+        let r = c1.redComponent + (c2.redComponent - c1.redComponent) * ease
+        let g = c1.greenComponent + (c2.greenComponent - c1.greenComponent) * ease
+        let b = c1.blueComponent + (c2.blueComponent - c1.blueComponent) * ease
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
+    }
+
+    /// Downsamples album artwork to an 8x8 RGBA buffer (< 0.05ms) and picks the most vibrant OLED-friendly hue.
+    /// Returns nil for monochrome / grayscale / near-black covers so we cleanly fall back to emerald green.
+    private static func extractVibrantAccentColor(from image: NSImage) -> NSColor? {
+        let dim = 8
+        var pixels = [UInt8](repeating: 0, count: dim * dim * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: dim,
+            height: dim,
+            bitsPerComponent: 8,
+            bytesPerRow: dim * 4,
+            space: rgbColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.interpolationQuality = .low
+        let rect = CGRect(x: 0, y: 0, width: dim, height: dim)
+        if let cgImg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            ctx.draw(cgImg, in: rect)
+        } else {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+            image.draw(in: rect, from: .zero, operation: .copy, fraction: 1.0)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // 12 hue buckets (30 deg each) weighted by saturation & mid-high luminance
+        let bins = 12
+        var binWeight = [Double](repeating: 0, count: bins)
+        var binR = [Double](repeating: 0, count: bins)
+        var binG = [Double](repeating: 0, count: bins)
+        var binB = [Double](repeating: 0, count: bins)
+
+        for i in 0..<(dim * dim) {
+            let base = i * 4
+            let a = Double(pixels[base + 3]) / 255.0
+            if a < 0.25 { continue }
+            let r = min(1.0, (Double(pixels[base]) / 255.0) / a)
+            let g = min(1.0, (Double(pixels[base + 1]) / 255.0) / a)
+            let b = min(1.0, (Double(pixels[base + 2]) / 255.0) / a)
+
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let delta = maxC - minC
+            let v = maxC
+            let s = maxC > 0.001 ? (delta / maxC) : 0.0
+
+            // Skip monochrome, near-black, or washed-out near-white pixels
+            if s < 0.22 || v < 0.18 || (s < 0.26 && v > 0.88) { continue }
+
+            var hue: Double = 0
+            if delta > 0.0001 {
+                if maxC == r {
+                    hue = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0)
+                } else if maxC == g {
+                    hue = ((b - r) / delta) + 2.0
+                } else {
+                    hue = ((r - g) / delta) + 4.0
+                }
+                hue /= 6.0
+                if hue < 0 { hue += 1.0 }
+            }
+
+            let bin = min(bins - 1, max(0, Int(hue * Double(bins))))
+            let lumWeight = max(0.25, 1.0 - abs(v - 0.62) * 0.75)
+            let w = pow(s, 1.55) * lumWeight * a
+            binWeight[bin] += w
+            binR[bin] += r * w
+            binG[bin] += g * w
+            binB[bin] += b * w
+        }
+
+        var bestBin = -1
+        var bestW = 0.0
+        for b in 0..<bins {
+            if binWeight[b] > bestW {
+                bestW = binWeight[b]
+                bestBin = b
+            }
+        }
+        guard bestBin >= 0, bestW >= 0.45 else { return nil }
+
+        let avgR = CGFloat(binR[bestBin] / bestW)
+        let avgG = CGFloat(binG[bestBin] / bestW)
+        let avgB = CGFloat(binB[bestBin] / bestW)
+        let raw = NSColor(calibratedRed: avgR, green: avgG, blue: avgB, alpha: 1.0)
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0, al: CGFloat = 1
+        raw.getHue(&h, saturation: &s, brightness: &v, alpha: &al)
+
+        // Ensure crisp OLED vibrancy and readability on pure black
+        let oledS = min(0.88, max(0.56, s))
+        let oledV = min(0.98, max(0.78, v))
+        return NSColor(calibratedHue: h, saturation: oledS, brightness: oledV, alpha: 1.0)
+    }
+
+    private func currentLyricOffset() -> Double {
+        guard !currentLyricsKey.isEmpty else { return 0 }
+        return lyricOffsetsByTrack[currentLyricsKey] ?? 0
+    }
+
+    private func currentLyricElapsed() -> Double {
+        return max(0, currentPlaybackElapsed() + currentLyricOffset())
+    }
+
+    private func jumpToAdjacentLyricLine(direction: Int) {
+        guard mediaState.canSeek, mediaState.duration > 0,
+              let lines = currentLyrics?.lines, !lines.isEmpty else {
+            return
+        }
+        let elapsed = currentLyricElapsed()
+        let curIdx = currentLyrics?.activeLine(at: elapsed)?.index ?? -1
+
+        var targetIdx: Int? = nil
+        if direction > 0 {
+            var i = max(0, curIdx + 1)
+            while i < lines.count {
+                if !lines[i].text.isEmpty { targetIdx = i; break }
+                i += 1
+            }
+        } else {
+            var i = (curIdx >= 0 ? curIdx - 1 : lines.count - 1)
+            while i >= 0 {
+                if !lines[i].text.isEmpty { targetIdx = i; break }
+                i -= 1
+            }
+            // If already on the very first line, jump to its start
+            if targetIdx == nil, curIdx >= 0, curIdx < lines.count, !lines[curIdx].text.isEmpty {
+                targetIdx = curIdx
+            }
+        }
+
+        guard let idx = targetIdx else { return }
+        let lineTime = lines[idx].time
+        let seekSec = max(0, min(mediaState.duration - 0.2, lineTime - currentLyricOffset()))
+        mediaState.elapsed = seekSec
+        mediaState.fetchedAt = Date()
+        _ = syncActiveLyricIndex(elapsed: seekSec + currentLyricOffset(), animate: true)
+        needsDisplay = true
+        MediaController.shared.seek(to: seekSec) { [weak self] state in
+            self?.applyExternalMediaState(state)
         }
     }
 
@@ -670,7 +1424,7 @@ final class CockpitView: NSView {
         LyricsProvider.shared.fetchLyrics(title: title, artist: artist, album: album, duration: duration) { [weak self] lyrics in
             guard let self = self, self.currentLyricsKey == key else { return }
             self.currentLyrics = lyrics
-            _ = self.syncActiveLyricIndex(elapsed: self.currentPlaybackElapsed(), animate: true)
+            _ = self.syncActiveLyricIndex(elapsed: self.currentLyricElapsed(), animate: true)
             if case .media = self.activeHUD {
                 self.configureMediaTickTimer()
                 self.needsDisplay = true
@@ -702,29 +1456,65 @@ final class CockpitView: NSView {
         }
 
         mediaState = next
+        let newTrackKey = next.title.isEmpty ? "" : "\(next.title)|\(next.artist)"
+        let isRealSongSwitch = !newTrackKey.isEmpty && newTrackKey != lastObservedMediaTrackKey
+        if !newTrackKey.isEmpty {
+            lastObservedMediaTrackKey = newTrackKey
+        }
+        if isRealSongSwitch && next.isPlaying {
+            pendingHomeArtTrackKey = newTrackKey
+        }
+
         if trackChanged {
             mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
             lastRenderedMediaSecond = -1
             numericRoller.reset(key: "media.elapsed")
         }
-        if case .media = activeHUD {
+        updateMediaAccentForCurrentTrack(animate: trackChanged)
+
+        // When on the home cockpit and a new song starts, briefly show its album cover (~2.8s)
+        // in the right waveform slot, then smoothly crossfade back to the album-tinted waveform!
+        if case .none = activeHUD {
+            if let pending = pendingHomeArtTrackKey, pending == newTrackKey, let art = next.artwork {
+                pendingHomeArtTrackKey = nil
+                triggerHomeAlbumArtFlash(image: art)
+            } else if isAudioPlaying {
+                setNeedsDisplay(panelRects(for: bounds).clock)
+            }
+        } else if case .media = activeHUD {
+            if pendingHomeArtTrackKey == newTrackKey {
+                pendingHomeArtTrackKey = nil
+            }
             refreshLyricsForCurrentTrack()
-            _ = syncActiveLyricIndex(elapsed: currentPlaybackElapsed(), animate: !trackChanged)
+            _ = syncActiveLyricIndex(elapsed: currentLyricElapsed(), animate: !trackChanged)
             configureMediaTickTimer()
             needsDisplay = true
         }
     }
 
-    private func openMediaOverlay(togglePlayback: Bool, pinned: Bool) {
+    private func openMediaOverlay(togglePlayback: Bool, pinned: Bool, originRect: NSRect? = nil, animated: Bool = true) {
         cancelLongPress()
+        let wasHome: Bool = {
+            if case .none = activeHUD { return true }
+            return false
+        }()
+        let homeSnap: CGImage? = (animated && wasHome && isMascotAnimationAllowed && previewTimeOverride == nil)
+            ? captureViewSnapshot(for: .none)
+            : nil
+
         // Immediately purge stale state if the previous player app was quit!
         MediaController.shared.invalidateIfClosed()
         mediaState = MediaController.shared.lastState
+        updateMediaAccentForCurrentTrack(animate: false)
         activeHUD = .media
         configureMascotTimer()
         isMediaOverlayPinned = pinned
         mediaPressedButton = nil
         isScrubbingMedia = false
+        metaSwipeOffsetX = 0
+        metaSwipeArmedDir = 0
+        isNudgingLyricsSync = false
+        lyricsSwipeHint = 0
         jogNormalizedOffset = 0
         jogAccumulatedSec = 0
         mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
@@ -734,9 +1524,26 @@ final class CockpitView: NSView {
         numericRoller.reset(key: "media.elapsed")
         stopLyricTransitionBurst()
         refreshLyricsForCurrentTrack()
-        _ = syncActiveLyricIndex(elapsed: currentPlaybackElapsed(), animate: false)
-        needsDisplay = true
+        _ = syncActiveLyricIndex(elapsed: currentLyricElapsed(), animate: false)
         resetMediaAutoDismissIfNeeded()
+
+        let heroOrigin = originRect ?? panelRects(for: bounds).clock
+        let heroAccent = resolvedMediaAccent(at: CFAbsoluteTimeGetCurrent())
+        lastExpandedOriginRect = heroOrigin
+        lastExpandedAccent = heroAccent
+
+        if let homeSnap = homeSnap, let expSnap = captureViewSnapshot(for: .media) {
+            startHUDMorphTransition(
+                homeImage: homeSnap,
+                expandedImage: expSnap,
+                originRect: heroOrigin,
+                accent: heroAccent,
+                opening: true
+            )
+        } else {
+            cancelHUDTransition()
+            needsDisplay = true
+        }
 
         let onState: (NowPlayingState) -> Void = { [weak self] state in
             self?.applyExternalMediaState(state)
@@ -752,18 +1559,19 @@ final class CockpitView: NSView {
     }
 
     /// Runs buttery 60 FPS partial-rect redraw ONLY when Media Overlay is open AND word-synced
-    /// karaoke lyrics are actively playing; 30 FPS when marquee text overflows; ~6.67 Hz for line-synced
-    /// lyrics; otherwise 2 Hz for the elapsed timestamp (and stops completely on dismiss).
+    /// karaoke lyrics are actively playing; 30 FPS when the animated matrix scrubber or marquee is active;
+    /// otherwise 2 Hz when paused (and stops completely on dismiss).
     private func configureMediaTickTimer(force: Bool = false) {
         let metaMarquee = mediaMetaNeedsMarquee()
         let lineMarquee = mediaLineLyricNeedsMarquee()
         let wordAnim = mediaNeedsWordSyncAnimation()
+        let matrixAnim = (mediaState.canSeek && mediaState.duration > 0 && mediaState.isPlaying)
         let hasLyrics = hasActiveSyncedLyrics
 
         let interval: TimeInterval
         if wordAnim {
             interval = 1.0 / 60.0
-        } else if metaMarquee || lineMarquee {
+        } else if matrixAnim || metaMarquee || lineMarquee {
             interval = 1.0 / 30.0
         } else if hasLyrics {
             interval = 0.15
@@ -781,8 +1589,14 @@ final class CockpitView: NSView {
         // only poll every ~3s for external desktop-app seeks (1s for universal/VLC players).
         let isPushPlayer = (mediaState.source == .spotify || mediaState.source == .music)
         let pollMultiplier = isPushPlayer ? 3 : 1
-        let metadataRefreshEvery = (wordAnim ? 60 : ((metaMarquee || lineMarquee) ? 30 : (hasLyrics ? 7 : 2))) * pollMultiplier
-        let scrubberRedrawEvery = wordAnim ? 30 : ((metaMarquee || lineMarquee) ? 15 : (hasLyrics ? 3 : 1)) // ~2x/sec scrubber progress
+        let metadataRefreshEvery = (wordAnim ? 60 : ((matrixAnim || metaMarquee || lineMarquee) ? 30 : (hasLyrics ? 7 : 2))) * pollMultiplier
+        // Matrix scrubber animates smoothly at 30 FPS while playing (every 2nd tick at 60Hz, every tick at 30Hz)
+        let scrubberRedrawEvery: Int
+        if matrixAnim {
+            scrubberRedrawEvery = wordAnim ? 2 : 1
+        } else {
+            scrubberRedrawEvery = wordAnim ? 30 : ((metaMarquee || lineMarquee) ? 15 : (hasLyrics ? 3 : 1))
+        }
         let tick = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self = self, case .media = self.activeHUD else { return }
             if self.isScrubbingMedia { return }
@@ -795,7 +1609,7 @@ final class CockpitView: NSView {
                 }
             }
 
-            let lyricChanged = self.syncActiveLyricIndex(elapsed: self.currentPlaybackElapsed())
+            let lyricChanged = self.syncActiveLyricIndex(elapsed: self.currentLyricElapsed())
             if lyricChanged {
                 self.configureMediaTickTimer()
             }
@@ -829,7 +1643,7 @@ final class CockpitView: NSView {
                 self.setNeedsDisplay(dirty)
             }
         }
-        tick.tolerance = wordAnim ? 0.002 : ((metaMarquee || lineMarquee) ? 0.006 : (hasLyrics ? 0.03 : 0.08))
+        tick.tolerance = wordAnim ? 0.002 : ((matrixAnim || metaMarquee || lineMarquee) ? 0.006 : (hasLyrics ? 0.03 : 0.08))
         RunLoop.main.add(tick, forMode: .common)
         mediaTickTimer = tick
     }
@@ -846,7 +1660,7 @@ final class CockpitView: NSView {
         guard hasActiveSyncedLyrics else { return false }
         let r = mediaOverlayRects(for: bounds)
         guard r.lyrics.width > 0,
-              let active = currentLyrics?.activeLine(at: currentPlaybackElapsed()),
+              let active = currentLyrics?.activeLine(at: currentLyricElapsed()),
               !active.line.isWordSynced,
               !active.line.text.isEmpty else {
             return false
@@ -860,29 +1674,36 @@ final class CockpitView: NSView {
               mediaState.isPlaying,
               let lyrics = currentLyrics,
               lyrics.isWordSynced,
-              let active = lyrics.activeLine(at: currentPlaybackElapsed()),
+              let active = lyrics.activeLine(at: currentLyricElapsed()),
               active.line.isWordSynced else {
             return false
         }
         return true
     }
 
-    // MARK: - Multi-Touch Handling (Pure Eyes-Free Volume, Brightness & Long-Press Media)
+    // MARK: - Multi-Touch Handling (Volume, Brightness, Keyboard Backlight, Media Swipe & Interactive Lyrics)
     override func touchesBegan(with event: NSEvent) {
         let active = Array(event.touches(matching: .touching, in: self))
         let count = active.count
         peakTouchCount = max(peakTouchCount, count)
         let now = ProcessInfo.processInfo.systemUptime
 
-        // Any multi-finger touch cancels single-finger long press immediately
+        // Any multi-finger touch cancels single-finger long press, morph transition & lyrics hold immediately
         if count >= 2 {
             cancelLongPress()
+            cancelHUDTransition()
+            lyricNudgeHoldWorkItem?.cancel()
+            lyricNudgeHoldWorkItem = nil
+            metaSwipeOffsetX = 0
+            metaSwipeArmedDir = 0
+            isNudgingLyricsSync = false
+            lyricsSwipeHint = 0
         }
 
         if count == 1 {
             let pt = active[0].location(in: self)
 
-            // If Volume or Brightness slider HUD is already open:
+            // If Volume, Display Brightness, or Keyboard Backlight slider HUD is already open:
             // tapping the right-hand % label immediately dismisses back to home layout;
             // touching anywhere else grabs the slider for 1-finger fine control!
             if case .volume(let displayedVol, _) = activeHUD {
@@ -891,7 +1712,7 @@ final class CockpitView: NSView {
                 cancelSliderSyncAndEase()
                 let startVol = hadPendingSync ? displayedVol : AudioController.shared.getVolume()
                 if sliderDismissRect(for: bounds).contains(pt) {
-                    gestureMode = .sliderDismissTap(startX: pt.x, isVolume: true, initialValue: startVol)
+                    gestureMode = .sliderDismissTap(startX: pt.x, kind: .volume, initialValue: startVol)
                 } else {
                     gestureMode = .volumeSlide(makeSliderState(touches: active, initialValue: startVol, now: now))
                 }
@@ -903,37 +1724,67 @@ final class CockpitView: NSView {
                 cancelSliderSyncAndEase()
                 let startBright = hadPendingSync ? displayedBright : BrightnessController.shared.getDisplayBrightness()
                 if sliderDismissRect(for: bounds).contains(pt) {
-                    gestureMode = .sliderDismissTap(startX: pt.x, isVolume: false, initialValue: startBright)
+                    gestureMode = .sliderDismissTap(startX: pt.x, kind: .brightness, initialValue: startBright)
                 } else {
                     gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: startBright, now: now))
                 }
                 return
             }
+            if case .keyboardBrightness(let displayedKB) = activeHUD {
+                hudDismissTimer?.invalidate()
+                let hadPendingSync = (sliderSyncWorkItem != nil || sliderEaseTimer != nil)
+                cancelSliderSyncAndEase()
+                let startKB = hadPendingSync ? displayedKB : BrightnessController.shared.getKeyboardBrightness()
+                if sliderDismissRect(for: bounds).contains(pt) {
+                    gestureMode = .sliderDismissTap(startX: pt.x, kind: .keyboardBrightness, initialValue: startKB)
+                } else {
+                    gestureMode = .keyboardBrightnessSlide(makeSliderState(touches: active, initialValue: startKB, now: now))
+                }
+                return
+            }
 
-            // If Media Overlay is currently open, route 1-finger touches directly to Media controls / scrubber
+            // If Media Overlay is currently open, route 1-finger touches directly to Media controls / swipes / scrubber
             if case .media = activeHUD {
                 let mRects = mediaOverlayRects(for: bounds)
                 resetMediaAutoDismissIfNeeded()
 
-                if mRects.prev.contains(pt) {
-                    mediaPressedButton = .prev
-                    gestureMode = .mediaButtonTap(button: .prev)
-                    needsDisplay = true
-                    return
-                } else if mRects.playPause.contains(pt) {
+                if mRects.playPause.contains(pt) {
                     mediaPressedButton = .playPause
                     gestureMode = .mediaButtonTap(button: .playPause)
-                    needsDisplay = true
-                    return
-                } else if mRects.next.contains(pt) {
-                    mediaPressedButton = .next
-                    gestureMode = .mediaButtonTap(button: .next)
-                    needsDisplay = true
+                    setNeedsDisplay(mRects.playPause)
                     return
                 } else if mRects.close.contains(pt) {
                     mediaPressedButton = .close
                     gestureMode = .mediaButtonTap(button: .close)
-                    needsDisplay = true
+                    setNeedsDisplay(mRects.close)
+                    return
+                } else if mRects.meta.contains(pt) {
+                    // Spotify-iOS style horizontal swipe on song metadata -> Next / Previous track!
+                    metaSwipeOffsetX = 0
+                    metaSwipeArmedDir = 0
+                    gestureMode = .mediaMetaSwipe(startX: pt.x, currentDX: 0)
+                    hudDismissTimer?.invalidate()
+                    return
+                } else if mRects.lyrics.width > 0 && mRects.lyrics.contains(pt) {
+                    // Interactive Lyrics Pill: quick swipe = prev/next line; hold 0.40s + slide = live sync nudge!
+                    let startOffset = currentLyricOffset()
+                    isNudgingLyricsSync = false
+                    lyricsSwipeHint = 0
+                    gestureMode = .mediaLyricsInteract(startX: pt.x, startTime: now, isNudgeMode: false, startOffset: startOffset, currentDX: 0)
+                    hudDismissTimer?.invalidate()
+                    lyricNudgeHoldWorkItem?.cancel()
+                    let holdWork = DispatchWorkItem { [weak self] in
+                        guard let self = self else { return }
+                        if case .mediaLyricsInteract(let sx, let st, let nudging, let so, let cdx) = self.gestureMode,
+                           !nudging, abs(cdx) < 10.0, self.peakTouchCount == 1 {
+                            self.isNudgingLyricsSync = true
+                            self.lyricsSwipeHint = 0
+                            self.gestureMode = .mediaLyricsInteract(startX: sx, startTime: st, isNudgeMode: true, startOffset: so, currentDX: cdx)
+                            self.setNeedsDisplay(self.mediaOverlayRects(for: self.bounds).lyrics)
+                        }
+                    }
+                    lyricNudgeHoldWorkItem = holdWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.40, execute: holdWork)
                     return
                 } else if mediaState.canSeek && mediaState.duration > 0 {
                     if mRects.scrubberHit.contains(pt) {
@@ -975,17 +1826,28 @@ final class CockpitView: NSView {
             cancelLongPress()
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
-                if case .pendingTap = self.gestureMode, self.peakTouchCount == 1 {
+                if case .pendingTap(let startPt, _) = self.gestureMode, self.peakTouchCount == 1 {
                     self.gestureMode = .longPressConsumed
-                    self.openMediaOverlay(togglePlayback: true, pinned: false)
+                    let pillW: CGFloat = 96.0
+                    let ox = min(self.bounds.width - pillW, max(0, startPt.x - pillW / 2.0))
+                    self.openMediaOverlay(
+                        togglePlayback: true,
+                        pinned: false,
+                        originRect: NSRect(x: ox, y: 0, width: pillW, height: self.bounds.height),
+                        animated: true
+                    )
                 }
             }
             longPressWorkItem = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: work)
         } else if count == 2 {
             let avgX = averageX(active)
-            // If already in a Brightness or Volume slide, smoothly re-anchor without resetting or jumping!
+            // If already in any slider slide, smoothly re-anchor without resetting or jumping!
             switch gestureMode {
+            case .keyboardBrightnessSlide(var st):
+                reanchorSliderState(&st, touches: active, now: now)
+                gestureMode = .keyboardBrightnessSlide(st)
+                return
             case .brightnessSlide(var st):
                 reanchorSliderState(&st, touches: active, now: now)
                 gestureMode = .brightnessSlide(st)
@@ -999,22 +1861,50 @@ final class CockpitView: NSView {
             }
             let curVol = AudioController.shared.getVolume()
             gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: curVol)
-        } else if count >= 3 {
-            if case .brightnessSlide(var st) = gestureMode {
+        } else if count == 3 {
+            let avgX = averageX(active)
+            switch gestureMode {
+            case .keyboardBrightnessSlide(var st):
+                reanchorSliderState(&st, touches: active, now: now)
+                gestureMode = .keyboardBrightnessSlide(st)
+                return
+            case .brightnessSlide(var st):
                 reanchorSliderState(&st, touches: active, now: now)
                 gestureMode = .brightnessSlide(st)
                 return
+            default:
+                break
             }
-            cancelSliderSyncAndEase()
+            // Brief 55ms pending window so landing 4 fingers for Keyboard Backlight never bumps Display Brightness!
             let curBright = BrightnessController.shared.getDisplayBrightness()
-            gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: curBright, now: now, settle: true))
-            hudDismissTimer?.invalidate()
-            mediaTickTimer?.invalidate()
-            mediaTickTimer = nil
-            mediaTickInterval = 0
-            activeHUD = .brightness(value: curBright)
-            needsDisplay = true
+            gestureMode = .threeFingerPending(startX: avgX, startTime: now, startBrightness: curBright)
+        } else if count >= 4 {
+            if case .keyboardBrightnessSlide(var st) = gestureMode {
+                reanchorSliderState(&st, touches: active, now: now)
+                gestureMode = .keyboardBrightnessSlide(st)
+                return
+            }
+            enterKeyboardBrightnessSlide(touches: active, now: now)
         }
+    }
+
+    private func enterKeyboardBrightnessSlide(touches: [NSTouch], now: TimeInterval) {
+        captureSliderReturnTargetIfNeeded()
+        cancelSliderSyncAndEase()
+        let curKB = BrightnessController.shared.getKeyboardBrightness()
+        gestureMode = .keyboardBrightnessSlide(makeSliderState(touches: touches, initialValue: curKB, now: now, settle: true))
+        hudDismissTimer?.invalidate()
+        cancelHUDTransition()
+        mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
+        activeHUD = .keyboardBrightness(value: curKB)
+        needsDisplay = true
+    }
+
+    private func enterDisplayBrightnessPendingOrSlide(touches: [NSTouch], avgX: CGFloat, now: TimeInterval) {
+        let curBright = BrightnessController.shared.getDisplayBrightness()
+        gestureMode = .threeFingerPending(startX: avgX, startTime: now, startBrightness: curBright)
     }
 
     override func touchesMoved(with event: NSEvent) {
@@ -1027,22 +1917,24 @@ final class CockpitView: NSView {
 
         if count >= 2 {
             cancelLongPress()
+            lyricNudgeHoldWorkItem?.cancel()
+            lyricNudgeHoldWorkItem = nil
             mediaPressedButton = nil
             isScrubbingMedia = false
+            metaSwipeOffsetX = 0
+            metaSwipeArmedDir = 0
+            isNudgingLyricsSync = false
+            lyricsSwipeHint = 0
         }
 
         let avgX = averageX(active)
 
         switch gestureMode {
         case .pendingTap(let startPt, _):
-            if count >= 3 {
-                cancelSliderSyncAndEase()
-                let b = BrightnessController.shared.getDisplayBrightness()
-                gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: b, now: now, settle: true))
-                hudDismissTimer?.invalidate()
-                mediaTickTimer?.invalidate()
-                activeHUD = .brightness(value: b)
-                needsDisplay = true
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
             } else if count == 2 {
                 let v = AudioController.shared.getVolume()
                 gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
@@ -1075,8 +1967,66 @@ final class CockpitView: NSView {
                 needsDisplay = true
             }
 
+        case .mediaMetaSwipe(let startX, _):
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            } else {
+                let dx = active[0].location(in: self).x - startX
+                let sign: CGFloat = dx >= 0 ? 1 : -1
+                metaSwipeOffsetX = sign * min(44.0, abs(dx) * 0.72)
+                metaSwipeArmedDir = (dx <= -34.0) ? -1 : ((dx >= 34.0) ? 1 : 0)
+                gestureMode = .mediaMetaSwipe(startX: startX, currentDX: dx)
+                setNeedsDisplay(mediaOverlayRects(for: bounds).meta)
+            }
+
+        case .mediaLyricsInteract(let startX, let startTime, let isNudgeMode, let startOffset, _):
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            } else {
+                let dx = active[0].location(in: self).x - startX
+                if isNudgeMode {
+                    // Slide left/right in 0.1s steps (every 14pt = 0.1s), clamped to -5.0...+5.0s
+                    let raw = startOffset + Double(dx / 14.0) * 0.1
+                    let stepped = min(5.0, max(-5.0, (raw * 10.0).rounded() / 10.0))
+                    if !currentLyricsKey.isEmpty {
+                        lyricOffsetsByTrack[currentLyricsKey] = stepped
+                    }
+                    _ = syncActiveLyricIndex(elapsed: currentLyricElapsed(), animate: false)
+                    gestureMode = .mediaLyricsInteract(startX: startX, startTime: startTime, isNudgeMode: true, startOffset: startOffset, currentDX: dx)
+                    setNeedsDisplay(mediaOverlayRects(for: bounds).lyrics)
+                } else {
+                    if abs(dx) >= 10.0 {
+                        lyricNudgeHoldWorkItem?.cancel()
+                        lyricNudgeHoldWorkItem = nil
+                    }
+                    let nextHint = (dx <= -26.0) ? 1 : ((dx >= 26.0) ? -1 : 0)
+                    let hintChanged = (nextHint != lyricsSwipeHint)
+                    lyricsSwipeHint = nextHint
+                    gestureMode = .mediaLyricsInteract(startX: startX, startTime: startTime, isNudgeMode: false, startOffset: startOffset, currentDX: dx)
+                    if hintChanged {
+                        setNeedsDisplay(mediaOverlayRects(for: bounds).lyrics)
+                    }
+                }
+            }
+
         case .mediaButtonTap:
-            if count >= 2 {
+            if count >= 4 {
+                mediaPressedButton = nil
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                mediaPressedButton = nil
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
                 mediaPressedButton = nil
                 let v = AudioController.shared.getVolume()
                 gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
@@ -1086,14 +2036,10 @@ final class CockpitView: NSView {
             break
 
         case .twoFingerPending(let startX, let startTime, let startVol):
-            if count >= 3 {
-                cancelSliderSyncAndEase()
-                let b = BrightnessController.shared.getDisplayBrightness()
-                gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: b, now: now, settle: true))
-                hudDismissTimer?.invalidate()
-                mediaTickTimer?.invalidate()
-                activeHUD = .brightness(value: b)
-                needsDisplay = true
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
             } else {
                 // Slightly higher threshold during the first 55ms so landing 3 fingers for Brightness
                 // never accidentally bumps Volume while finger 3 is still arriving.
@@ -1102,46 +2048,62 @@ final class CockpitView: NSView {
                 if abs(initialDx) > threshold {
                     cancelSliderSyncAndEase()
                     var st = makeSliderState(touches: active, initialValue: startVol, now: now)
-                    applySliderDelta(initialDx, touchCount: count, isVolume: true, state: &st)
+                    applySliderDelta(initialDx, touchCount: count, kind: .volume, state: &st)
                     gestureMode = .volumeSlide(st)
                 }
             }
 
+        case .threeFingerPending(let startX, let startTime, let startBright):
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else {
+                // 55ms settle window so landing 4 fingers for Keyboard Backlight never bumps Display Brightness!
+                let threshold: CGFloat = (now - startTime) < 0.055 ? 9.0 : 4.5
+                let initialDx = avgX - startX
+                if abs(initialDx) > threshold {
+                    cancelSliderSyncAndEase()
+                    var st = makeSliderState(touches: active, initialValue: startBright, now: now)
+                    applySliderDelta(initialDx, touchCount: count, kind: .brightness, state: &st)
+                    gestureMode = .brightnessSlide(st)
+                }
+            }
+
         case .volumeSlide(var st):
-            if count >= 3 {
-                cancelSliderSyncAndEase()
-                let b = BrightnessController.shared.getDisplayBrightness()
-                gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: b, now: now, settle: true))
-                hudDismissTimer?.invalidate()
-                mediaTickTimer?.invalidate()
-                activeHUD = .brightness(value: b)
-                needsDisplay = true
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
             } else {
                 let rawDx = computeRobustDeltaX(touches: active, state: &st, now: now)
                 if rawDx != 0 {
-                    applySliderDelta(rawDx, touchCount: count, isVolume: true, state: &st)
+                    applySliderDelta(rawDx, touchCount: count, kind: .volume, state: &st)
                 }
                 gestureMode = .volumeSlide(st)
             }
 
         case .brightnessSlide(var st):
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else {
+                let rawDx = computeRobustDeltaX(touches: active, state: &st, now: now)
+                if rawDx != 0 {
+                    applySliderDelta(rawDx, touchCount: count, kind: .brightness, state: &st)
+                }
+                gestureMode = .brightnessSlide(st)
+            }
+
+        case .keyboardBrightnessSlide(var st):
             let rawDx = computeRobustDeltaX(touches: active, state: &st, now: now)
             if rawDx != 0 {
-                applySliderDelta(rawDx, touchCount: count, isVolume: false, state: &st)
+                applySliderDelta(rawDx, touchCount: count, kind: .keyboardBrightness, state: &st)
             }
-            gestureMode = .brightnessSlide(st)
+            gestureMode = .keyboardBrightnessSlide(st)
 
-        case .sliderDismissTap(let startX, let isVolume, let initialValue):
-            if count >= 3 {
-                cancelSliderSyncAndEase()
-                let b = BrightnessController.shared.getDisplayBrightness()
-                gestureMode = .brightnessSlide(makeSliderState(touches: active, initialValue: b, now: now, settle: true))
-                hudDismissTimer?.invalidate()
-                mediaTickTimer?.invalidate()
-                mediaTickTimer = nil
-                mediaTickInterval = 0
-                activeHUD = .brightness(value: b)
-                needsDisplay = true
+        case .sliderDismissTap(let startX, let kind, let initialValue):
+            if count >= 4 {
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
             } else if count == 2 {
                 let v = AudioController.shared.getVolume()
                 gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
@@ -1149,8 +2111,12 @@ final class CockpitView: NSView {
                 let dx = avgX - startX
                 if abs(dx) >= 6.0 {
                     var st = makeSliderState(touches: active, initialValue: initialValue, now: now)
-                    applySliderDelta(dx, touchCount: count, isVolume: isVolume, state: &st)
-                    gestureMode = isVolume ? .volumeSlide(st) : .brightnessSlide(st)
+                    applySliderDelta(dx, touchCount: count, kind: kind, state: &st)
+                    switch kind {
+                    case .volume: gestureMode = .volumeSlide(st)
+                    case .brightness: gestureMode = .brightnessSlide(st)
+                    case .keyboardBrightness: gestureMode = .keyboardBrightnessSlide(st)
+                    }
                 }
             }
 
@@ -1163,10 +2129,13 @@ final class CockpitView: NSView {
         let remaining = Array(event.touches(matching: .touching, in: self))
         let now = ProcessInfo.processInfo.systemUptime
 
-        // If some fingers lifted while others remain (e.g., 3 -> 1 or 2 -> 1),
+        // If some fingers lifted while others remain (e.g., 4 -> 1, 3 -> 1, or 2 -> 1),
         // re-anchor touch identities immediately with a brief settle window so there is ZERO jump!
         if !remaining.isEmpty {
             switch gestureMode {
+            case .keyboardBrightnessSlide(var st):
+                reanchorSliderState(&st, touches: remaining, now: now)
+                gestureMode = .keyboardBrightnessSlide(st)
             case .brightnessSlide(var st):
                 reanchorSliderState(&st, touches: remaining, now: now)
                 gestureMode = .brightnessSlide(st)
@@ -1176,6 +2145,7 @@ final class CockpitView: NSView {
             case .twoFingerPending(_, _, let startVol):
                 // User started with 2 fingers and dropped to 1 finger -> open Volume panel for 1-finger fine control!
                 if remaining.count == 1 {
+                    captureSliderReturnTargetIfNeeded()
                     cancelSliderSyncAndEase()
                     let st = makeSliderState(touches: remaining, initialValue: startVol, now: now, settle: true)
                     gestureMode = .volumeSlide(st)
@@ -1186,6 +2156,19 @@ final class CockpitView: NSView {
                     activeHUD = .volume(value: startVol, muted: AudioController.shared.isMuted())
                     needsDisplay = true
                 }
+            case .threeFingerPending(_, _, let startBright):
+                if remaining.count <= 2 {
+                    captureSliderReturnTargetIfNeeded()
+                    cancelSliderSyncAndEase()
+                    let st = makeSliderState(touches: remaining, initialValue: startBright, now: now, settle: true)
+                    gestureMode = .brightnessSlide(st)
+                    hudDismissTimer?.invalidate()
+                    mediaTickTimer?.invalidate()
+                    mediaTickTimer = nil
+                    mediaTickInterval = 0
+                    activeHUD = .brightness(value: startBright)
+                    needsDisplay = true
+                }
             default:
                 break
             }
@@ -1193,6 +2176,8 @@ final class CockpitView: NSView {
         }
 
         cancelLongPress()
+        lyricNudgeHoldWorkItem?.cancel()
+        lyricNudgeHoldWorkItem = nil
 
         switch gestureMode {
         case .pendingTap(let startPt, let startTime):
@@ -1205,13 +2190,47 @@ final class CockpitView: NSView {
             handleMediaButton(button)
             needsDisplay = true
 
+        case .mediaMetaSwipe(_, let currentDX):
+            metaSwipeOffsetX = 0
+            metaSwipeArmedDir = 0
+            resetMediaAutoDismissIfNeeded()
+            if currentDX <= -34.0 {
+                // Swiped left on song name -> Next Track (Spotify iOS style!)
+                MediaController.shared.nextTrack { [weak self] state in
+                    guard let self = self else { return }
+                    self.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
+                    self.applyExternalMediaState(state)
+                }
+            } else if currentDX >= 34.0 {
+                // Swiped right on song name -> Previous Track!
+                MediaController.shared.previousTrack { [weak self] state in
+                    guard let self = self else { return }
+                    self.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
+                    self.applyExternalMediaState(state)
+                }
+            }
+            setNeedsDisplay(mediaOverlayRects(for: bounds).meta)
+
+        case .mediaLyricsInteract(_, _, let isNudgeMode, _, let currentDX):
+            isNudgingLyricsSync = false
+            lyricsSwipeHint = 0
+            resetMediaAutoDismissIfNeeded()
+            if !isNudgeMode {
+                if currentDX <= -26.0 {
+                    jumpToAdjacentLyricLine(direction: 1)
+                } else if currentDX >= 26.0 {
+                    jumpToAdjacentLyricLine(direction: -1)
+                }
+            }
+            setNeedsDisplay(mediaOverlayRects(for: bounds).lyrics)
+
         case .mediaScrubbing:
             isScrubbingMedia = false
             if mediaState.canSeek && mediaState.duration > 0 {
                 let targetSec = Double(scrubPreviewFraction) * mediaState.duration
                 mediaState.elapsed = targetSec
                 mediaState.fetchedAt = Date()
-                _ = syncActiveLyricIndex(elapsed: targetSec, animate: false)
+                _ = syncActiveLyricIndex(elapsed: targetSec + currentLyricOffset(), animate: false)
                 MediaController.shared.seek(to: targetSec) { [weak self] state in
                     self?.applyExternalMediaState(state)
                 }
@@ -1231,26 +2250,36 @@ final class CockpitView: NSView {
 
         case .twoFingerPending(_, let startTime, _):
             if peakTouchCount == 2 && (now - startTime) < 0.28 {
+                captureSliderReturnTargetIfNeeded()
                 let muted = AudioController.shared.toggleMute()
                 let vol = AudioController.shared.getVolume()
                 mediaTickTimer?.invalidate()
+                mediaTickTimer = nil
+                mediaTickInterval = 0
                 cancelSliderSyncAndEase()
                 activeHUD = .volume(value: vol, muted: muted)
-                scheduleHUDDismiss(after: 1.0)
+                scheduleSliderDismiss(after: 1.0)
                 needsDisplay = true
             }
 
+        case .threeFingerPending:
+            break
+
         case .volumeSlide:
             // Reconcile once with hardware after HID queue settles, and linger 3.0s for 1F fine tuning
-            scheduleSliderHardwareSync(isVolume: true)
-            scheduleHUDDismiss(after: 3.0)
+            scheduleSliderHardwareSync(kind: .volume)
+            scheduleSliderDismiss(after: 3.0)
 
         case .brightnessSlide:
-            scheduleSliderHardwareSync(isVolume: false)
-            scheduleHUDDismiss(after: 3.0)
+            scheduleSliderHardwareSync(kind: .brightness)
+            scheduleSliderDismiss(after: 3.0)
+
+        case .keyboardBrightnessSlide:
+            scheduleSliderHardwareSync(kind: .keyboardBrightness)
+            scheduleSliderDismiss(after: 3.0)
 
         case .sliderDismissTap:
-            dismissActiveHUD()
+            dismissSliderHUD()
 
         case .idle:
             break
@@ -1262,18 +2291,34 @@ final class CockpitView: NSView {
 
     override func touchesCancelled(with event: NSEvent) {
         cancelLongPress()
+        lyricNudgeHoldWorkItem?.cancel()
+        lyricNudgeHoldWorkItem = nil
         mediaPressedButton = nil
         isScrubbingMedia = false
+        metaSwipeOffsetX = 0
+        metaSwipeArmedDir = 0
+        isNudgingLyricsSync = false
+        lyricsSwipeHint = 0
         if case .volumeSlide = gestureMode {
-            scheduleSliderHardwareSync(isVolume: true)
-            scheduleHUDDismiss(after: 3.0)
+            scheduleSliderHardwareSync(kind: .volume)
+            scheduleSliderDismiss(after: 3.0)
         }
         if case .brightnessSlide = gestureMode {
-            scheduleSliderHardwareSync(isVolume: false)
-            scheduleHUDDismiss(after: 3.0)
+            scheduleSliderHardwareSync(kind: .brightness)
+            scheduleSliderDismiss(after: 3.0)
+        }
+        if case .keyboardBrightnessSlide = gestureMode {
+            scheduleSliderHardwareSync(kind: .keyboardBrightness)
+            scheduleSliderDismiss(after: 3.0)
         }
         if case .sliderDismissTap = gestureMode {
-            scheduleHUDDismiss(after: 3.0)
+            scheduleSliderDismiss(after: 3.0)
+        }
+        if case .mediaMetaSwipe = gestureMode {
+            setNeedsDisplay(mediaOverlayRects(for: bounds).meta)
+        }
+        if case .mediaLyricsInteract = gestureMode {
+            setNeedsDisplay(mediaOverlayRects(for: bounds).lyrics)
         }
         gestureMode = .idle
         peakTouchCount = 0
@@ -1380,17 +2425,21 @@ final class CockpitView: NSView {
         return abs(rawDx) < 0.25 ? 0 : rawDx
     }
 
-    private func applySliderDelta(_ rawDx: CGFloat, touchCount: Int, isVolume: Bool, state st: inout SliderTrackState) {
+    private func applySliderDelta(_ rawDx: CGFloat, touchCount: Int, kind: SliderKind, state st: inout SliderTrackState) {
+        captureSliderReturnTargetIfNeeded()
         hudDismissTimer?.invalidate()
+        cancelHUDTransition()
         mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
         sliderEaseTimer?.invalidate()
         sliderEaseTimer = nil
 
-        // Finer sensitivity with 1 finger (0.65x) vs quick glide with 2-3 fingers (1.0x)
+        // Finer sensitivity with 1 finger (0.65x) vs quick glide with 2-4 fingers (1.0x)
         let scale: CGFloat = (touchCount == 1) ? 0.65 : 1.0
         let scaledDx = rawDx * scale
 
-        // 5.5pt per 1/64th fine native HID step (~352pt full 0-100% sweep at 2F/3F; ~541pt at 1F)
+        // 5.5pt per 1/64th fine native HID step (~352pt full 0-100% sweep at 2F-4F; ~541pt at 1F)
         let stepPx: CGFloat = 5.5
         let fullSweepPx: CGFloat = stepPx * 64.0
         let reversalDeadband: CGFloat = 1.35
@@ -1406,16 +2455,28 @@ final class CockpitView: NSView {
             // Boundary clamping: prevent accumulating unbounded credit past 0% or 100%,
             // while still allowing final steps if hardware curve hasn't reached true 0% / 100% yet.
             if st.visualValue <= 0.001 && st.stepCreditPx <= -stepPx {
-                let hwAtMin = isVolume
-                    ? (AudioController.shared.getVolume() <= 0.002 || AudioController.shared.isMuted())
-                    : (BrightnessController.shared.getDisplayBrightness() <= 0.002)
+                let hwAtMin: Bool
+                switch kind {
+                case .volume:
+                    hwAtMin = (AudioController.shared.getVolume() <= 0.002 || AudioController.shared.isMuted())
+                case .brightness:
+                    hwAtMin = (BrightnessController.shared.getDisplayBrightness() <= 0.002)
+                case .keyboardBrightness:
+                    hwAtMin = (BrightnessController.shared.getKeyboardBrightness() <= 0.002)
+                }
                 if hwAtMin {
                     st.stepCreditPx = 0
                 }
             } else if st.visualValue >= 0.999 && st.stepCreditPx >= stepPx {
-                let hwAtMax = isVolume
-                    ? (AudioController.shared.getVolume() >= 0.998)
-                    : (BrightnessController.shared.getDisplayBrightness() >= 0.998)
+                let hwAtMax: Bool
+                switch kind {
+                case .volume:
+                    hwAtMax = (AudioController.shared.getVolume() >= 0.998)
+                case .brightness:
+                    hwAtMax = (BrightnessController.shared.getDisplayBrightness() >= 0.998)
+                case .keyboardBrightness:
+                    hwAtMax = (BrightnessController.shared.getKeyboardBrightness() >= 0.998)
+                }
                 if hwAtMax {
                     st.stepCreditPx = 0
                 }
@@ -1447,32 +2508,43 @@ final class CockpitView: NSView {
             }
 
             if stepsToEmit != 0 {
-                if isVolume {
+                switch kind {
+                case .volume:
                     AudioController.shared.nudgeVolumeFine(steps: stepsToEmit)
-                } else {
+                case .brightness:
                     BrightnessController.shared.nudgeDisplayBrightnessFine(steps: stepsToEmit)
+                case .keyboardBrightness:
+                    BrightnessController.shared.nudgeKeyboardBrightnessFine(steps: stepsToEmit)
                 }
             }
 
-            if isVolume {
+            switch kind {
+            case .volume:
                 activeHUD = .volume(value: st.visualValue, muted: st.visualValue <= 0.004)
-            } else {
+            case .brightness:
                 activeHUD = .brightness(value: st.visualValue)
+            case .keyboardBrightness:
+                activeHUD = .keyboardBrightness(value: st.visualValue)
             }
             if abs(st.visualValue - prevVisual) > 0.0004 || stepsToEmit != 0 {
                 needsDisplay = true
             }
 
             // Debounced single hardware sync (only fires 160ms AFTER movement stops — never fights live drag!)
-            scheduleSliderHardwareSync(isVolume: isVolume)
+            scheduleSliderHardwareSync(kind: kind)
         } else {
-            if isVolume {
+            switch kind {
+            case .volume:
                 AudioController.shared.setVolume(st.visualValue, showOSD: true)
                 activeHUD = .volume(value: st.visualValue, muted: AudioController.shared.isMuted())
-            } else {
+            case .brightness:
                 let target = BrightnessController.shared.setDisplayBrightness(st.visualValue, showOSD: true)
                 st.visualValue = target
                 activeHUD = .brightness(value: target)
+            case .keyboardBrightness:
+                let target = BrightnessController.shared.setKeyboardBrightness(st.visualValue, showOSD: true)
+                st.visualValue = target
+                activeHUD = .keyboardBrightness(value: target)
             }
             needsDisplay = true
         }
@@ -1480,7 +2552,7 @@ final class CockpitView: NSView {
 
     /// Reconciles the Touch Bar slider with the true hardware value ONCE after the user pauses or lifts,
     /// using a silky 90ms ease so tiny HID curve differences settle invisibly with zero snap-back.
-    private func scheduleSliderHardwareSync(isVolume: Bool) {
+    private func scheduleSliderHardwareSync(kind: SliderKind) {
         sliderSyncWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
@@ -1490,7 +2562,8 @@ final class CockpitView: NSView {
             let hwMuted: Bool
             let currentDisplayed: Float
 
-            if isVolume {
+            switch kind {
+            case .volume:
                 guard case .volume(let cur, _) = self.activeHUD else { return }
                 currentDisplayed = cur
                 hwVal = AudioController.shared.getVolume()
@@ -1500,7 +2573,7 @@ final class CockpitView: NSView {
                     st.stepCreditPx = 0
                     self.gestureMode = .volumeSlide(st)
                 }
-            } else {
+            case .brightness:
                 guard case .brightness(let cur) = self.activeHUD else { return }
                 currentDisplayed = cur
                 hwVal = BrightnessController.shared.getDisplayBrightness()
@@ -1510,10 +2583,27 @@ final class CockpitView: NSView {
                     st.stepCreditPx = 0
                     self.gestureMode = .brightnessSlide(st)
                 }
+            case .keyboardBrightness:
+                guard case .keyboardBrightness(let cur) = self.activeHUD else { return }
+                currentDisplayed = cur
+                hwVal = BrightnessController.shared.getKeyboardBrightness()
+                hwMuted = false
+                if case .keyboardBrightnessSlide(var st) = self.gestureMode {
+                    st.visualValue = hwVal
+                    st.stepCreditPx = 0
+                    self.gestureMode = .keyboardBrightnessSlide(st)
+                }
             }
 
             if abs(hwVal - currentDisplayed) <= 0.008 || hwMuted {
-                self.activeHUD = isVolume ? .volume(value: hwVal, muted: hwMuted) : .brightness(value: hwVal)
+                switch kind {
+                case .volume:
+                    self.activeHUD = .volume(value: hwVal, muted: hwMuted)
+                case .brightness:
+                    self.activeHUD = .brightness(value: hwVal)
+                case .keyboardBrightness:
+                    self.activeHUD = .keyboardBrightness(value: hwVal)
+                }
                 self.needsDisplay = true
                 return
             }
@@ -1531,12 +2621,16 @@ final class CockpitView: NSView {
                 let eased = 1.0 - (1.0 - progress) * (1.0 - progress)
                 let val = startVal + (hwVal - startVal) * eased
 
-                if isVolume {
+                switch kind {
+                case .volume:
                     guard case .volume = self.activeHUD else { t.invalidate(); self.sliderEaseTimer = nil; return }
                     self.activeHUD = .volume(value: val, muted: hwMuted)
-                } else {
+                case .brightness:
                     guard case .brightness = self.activeHUD else { t.invalidate(); self.sliderEaseTimer = nil; return }
                     self.activeHUD = .brightness(value: val)
+                case .keyboardBrightness:
+                    guard case .keyboardBrightness = self.activeHUD else { t.invalidate(); self.sliderEaseTimer = nil; return }
+                    self.activeHUD = .keyboardBrightness(value: val)
                 }
                 self.needsDisplay = true
 
@@ -1555,14 +2649,7 @@ final class CockpitView: NSView {
     private func handleMediaButton(_ button: MediaButton) {
         switch button {
         case .close:
-            dismissActiveHUD()
-        case .prev:
-            resetMediaAutoDismissIfNeeded()
-            MediaController.shared.previousTrack { [weak self] state in
-                guard let self = self else { return }
-                self.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
-                self.applyExternalMediaState(state)
-            }
+            dismissActiveHUD(animated: true)
         case .playPause:
             resetMediaAutoDismissIfNeeded()
             mediaState.isPlaying.toggle()
@@ -1570,13 +2657,6 @@ final class CockpitView: NSView {
             needsDisplay = true
             MediaController.shared.togglePlayPause { [weak self] state in
                 self?.applyExternalMediaState(state)
-            }
-        case .next:
-            resetMediaAutoDismissIfNeeded()
-            MediaController.shared.nextTrack { [weak self] state in
-                guard let self = self else { return }
-                self.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
-                self.applyExternalMediaState(state)
             }
         case .skipBack:
             resetMediaAutoDismissIfNeeded()
@@ -1588,8 +2668,16 @@ final class CockpitView: NSView {
     }
 
     // MARK: - Expanded Live Panel Inspector (stays open until manually tapped/closed)
-    private func openInspector(_ kind: InspectorKind) {
+    private func openInspector(_ kind: InspectorKind, animated: Bool = true) {
         cancelLongPress()
+        let wasHome: Bool = {
+            if case .none = activeHUD { return true }
+            return false
+        }()
+        let homeSnap: CGImage? = (animated && wasHome && isMascotAnimationAllowed && previewTimeOverride == nil)
+            ? captureViewSnapshot(for: .none)
+            : nil
+
         hudDismissTimer?.invalidate()
         hudDismissTimer = nil
         mediaTickTimer?.invalidate()
@@ -1607,7 +2695,23 @@ final class CockpitView: NSView {
         numericRoller.resetPrefix("inspector.")
         activeHUD = .inspector(kind)
         configureMascotTimer()
-        needsDisplay = true
+
+        let (originRect, accent) = originAndAccent(for: kind)
+        lastExpandedOriginRect = originRect
+        lastExpandedAccent = accent
+
+        if let homeSnap = homeSnap, let expSnap = captureViewSnapshot(for: .inspector(kind)) {
+            startHUDMorphTransition(
+                homeImage: homeSnap,
+                expandedImage: expSnap,
+                originRect: originRect,
+                accent: accent,
+                opening: true
+            )
+        } else {
+            cancelHUDTransition()
+            needsDisplay = true
+        }
 
         if kind == .cpu {
             refreshTopProcesses(isCPU: true)
@@ -1653,8 +2757,12 @@ final class CockpitView: NSView {
             resetMediaAutoDismissIfNeeded()
             return
         }
-        // Dismiss any active toast, inspector, or agent flash if tapped
+        // Dismiss any active toast, inspector, or flash if tapped
         if case .infoToast = activeHUD {
+            dismissActiveHUD()
+            return
+        }
+        if case .airpodsToast = activeHUD {
             dismissActiveHUD()
             return
         }
@@ -1664,10 +2772,14 @@ final class CockpitView: NSView {
                 onCycleAgentHarness?()
                 return
             }
-            dismissActiveHUD()
+            dismissActiveHUD(animated: true)
             return
         }
         if case .agentFlash = activeHUD {
+            dismissActiveHUD()
+            return
+        }
+        if case .commandFlash = activeHUD {
             dismissActiveHUD()
             return
         }
@@ -1694,6 +2806,13 @@ final class CockpitView: NSView {
         } else if rects.power.contains(point) {
             openInspector(.power)
         } else if rects.network.contains(point) {
+            if let apName = connectedAirPodsName {
+                let splitX = floor(rects.network.minX + rects.network.width * 0.70)
+                if point.x >= splitX {
+                    showAirPodsBatteryToast(deviceName: apName, battery: connectedAirPodsBattery, duration: 5.2)
+                    return
+                }
+            }
             openInspector(.network)
         } else if rects.clock.contains(point) {
             openMediaOverlay(togglePlayback: false, pinned: true)
@@ -1739,6 +2858,13 @@ final class CockpitView: NSView {
         ctx.setFillColor(NSColor.black.cgColor)
         ctx.fill(dirtyRect)
 
+        // 60 FPS Hero-Morph Transition Overlay (Home Panel <-> Expanded Inspector / Media Overlay)
+        if let tr = hudTransition {
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            drawHUDMorphTransition(ctx: ctx, tr: tr, now: now)
+            return
+        }
+
         switch activeHUD {
         case .volume(let value, let muted):
             drawSliderHUD(
@@ -1760,8 +2886,23 @@ final class CockpitView: NSView {
             )
             return
 
+        case .keyboardBrightness(let value):
+            drawSliderHUD(
+                ctx: ctx,
+                iconName: value < 0.4 ? "light.min" : "light.max",
+                label: String(format: "%3d%%", Int(round(value * 100))),
+                fraction: CGFloat(value),
+                accent: NSColor(calibratedRed: 0.82, green: 0.76, blue: 1.0, alpha: 1.0)
+            )
+            return
+
         case .infoToast(let title, let detail, let accent):
             drawToastHUD(ctx: ctx, title: title, detail: detail, accent: accent)
+            return
+
+        case .airpodsToast(let name, let battery, let startTime):
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            drawAirPodsBatteryToast(ctx: ctx, name: name, battery: battery, elapsed: now - startTime)
             return
 
         case .inspector(let kind):
@@ -1776,6 +2917,10 @@ final class CockpitView: NSView {
             drawAgentAmberFlash(ctx: ctx, agent: agent, elapsed: CFAbsoluteTimeGetCurrent() - startTime)
             return
 
+        case .commandFlash(let ok, let command, let duration, let startTime):
+            drawCommandCompletionFlash(ctx: ctx, ok: ok, command: command, duration: duration, elapsed: CFAbsoluteTimeGetCurrent() - startTime)
+            return
+
         case .none:
             break
         }
@@ -1785,26 +2930,134 @@ final class CockpitView: NSView {
 
         if regionNeedsDraw(rects.cpu, dirtyRect: dirtyRect) {
             drawCPUPanel(ctx: ctx, rect: rects.cpu, dirtyRect: dirtyRect)
-            drawDivider(ctx: ctx, x: rects.cpu.maxX, height: bounds.height)
         }
         if regionNeedsDraw(rects.ram, dirtyRect: dirtyRect) {
             drawRAMPanel(ctx: ctx, rect: rects.ram, dirtyRect: dirtyRect)
-            drawDivider(ctx: ctx, x: rects.ram.maxX, height: bounds.height)
         }
         if regionNeedsDraw(rects.thermal, dirtyRect: dirtyRect) {
             drawThermalPanel(ctx: ctx, rect: rects.thermal, dirtyRect: dirtyRect)
-            drawDivider(ctx: ctx, x: rects.thermal.maxX, height: bounds.height)
         }
         if regionNeedsDraw(rects.power, dirtyRect: dirtyRect) {
             drawPowerPanel(ctx: ctx, rect: rects.power, dirtyRect: dirtyRect)
-            drawDivider(ctx: ctx, x: rects.power.maxX, height: bounds.height)
         }
         if regionNeedsDraw(rects.network, dirtyRect: dirtyRect) {
             drawNetworkPanel(ctx: ctx, rect: rects.network)
-            drawDivider(ctx: ctx, x: rects.network.maxX, height: bounds.height)
         }
         if regionNeedsDraw(rects.clock, dirtyRect: dirtyRect) {
             drawClockPanel(ctx: ctx, rect: rects.clock)
+        }
+
+        // Draw any 1pt section divider whose strip intersects the dirty region so partial-rect
+        // updates (e.g. 20 FPS waveform in Clock slot or 15 FPS Clawd mascot) never erase adjacent dividers!
+        for divX in [rects.cpu.maxX, rects.ram.maxX, rects.thermal.maxX, rects.power.maxX, rects.network.maxX] {
+            if regionNeedsDraw(NSRect(x: divX, y: 0, width: 1, height: bounds.height), dirtyRect: dirtyRect) {
+                drawDivider(ctx: ctx, x: divX, height: bounds.height)
+            }
+        }
+    }
+
+    // MARK: - 60 FPS Hero-Morph Transition Renderer (Home Panel <-> Expanded View)
+    private func drawHUDMorphTransition(ctx: CGContext, tr: HUDMorphTransition, now: CFAbsoluteTime) {
+        let rawT = min(1.0, max(0.0, (now - tr.startTime) / max(0.05, tr.duration)))
+
+        let expandFrac: CGFloat
+        if tr.opening {
+            // Snappy Apple spring-out deceleration for instant tactile lift
+            expandFrac = CGFloat(1.0 - pow(1.0 - rawT, 3.6))
+        } else {
+            // Velvety ease-out with zero abrupt stop at landing
+            let e = 1.0 - pow(1.0 - rawT, 3.0)
+            expandFrac = CGFloat(1.0 - e)
+        }
+
+        // Smoothstep helper for buttery-clean opacity curves
+        @inline(__always)
+        func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> CGFloat {
+            let t = min(1.0, max(0.0, (x - edge0) / max(0.0001, edge1 - edge0)))
+            return CGFloat(t * t * (3.0 - 2.0 * t))
+        }
+
+        let ef = Double(expandFrac)
+
+        // 1. Home Cockpit Backdrop: settles to exact 1.0 opacity & 1.0 scale BEFORE collapse finishes (zero pop!)
+        let homeAlpha: CGFloat
+        let homeScaleX: CGFloat
+        if tr.opening {
+            homeAlpha = 1.0 - smoothstep(0.0, 0.76, ef)
+            homeScaleX = 1.0 - 0.032 * expandFrac
+        } else {
+            // Reaches full 100% opacity & native scale smoothly by the final 22% of collapse
+            homeAlpha = 1.0 - smoothstep(0.22, 0.92, ef)
+            homeScaleX = 1.0 - 0.024 * smoothstep(0.18, 1.0, ef)
+        }
+
+        if homeAlpha > 0.005 {
+            let anchorX = tr.originRect.midX
+            ctx.saveGState()
+            ctx.setAlpha(homeAlpha)
+            if abs(homeScaleX - 1.0) > 0.0005 {
+                ctx.translateBy(x: anchorX, y: bounds.midY)
+                ctx.scaleBy(x: homeScaleX, y: 1.0)
+                ctx.translateBy(x: -anchorX, y: -bounds.midY)
+            }
+            ctx.interpolationQuality = .high
+            ctx.draw(tr.homeImage, in: bounds)
+            ctx.restoreGState()
+        }
+
+        // 2. Morphing Hero Pill expanding from / collapsing into originRect
+        let curMinX = tr.originRect.minX * (1.0 - expandFrac)
+        let curMaxX = tr.originRect.maxX + (bounds.width - tr.originRect.maxX) * expandFrac
+        let pillRect = CGRect(x: curMinX, y: 0, width: max(12.0, curMaxX - curMinX), height: bounds.height)
+        let cornerR: CGFloat = 6.5 * (1.0 - expandFrac)
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+
+        // Key smoothness polish: fade the pill's black backdrop smoothly to 0 on the final leg of collapse
+        // so the real home panel underneath is seamlessly revealed with 0% pixel pop on the last frame!
+        let pillBgAlpha: CGFloat = tr.opening
+            ? smoothstep(0.0, 0.26, ef)
+            : smoothstep(0.02, 0.42, ef)
+
+        if pillBgAlpha > 0.005 {
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.black.withAlphaComponent(pillBgAlpha).cgColor)
+            ctx.addPath(pillPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // Crossfading Expanded View clipped inside the morphing pill (fades out cleanly before pill gets tiny)
+        let expAlpha: CGFloat = tr.opening
+            ? smoothstep(0.08, 0.80, ef)
+            : smoothstep(0.18, 0.88, ef)
+
+        if expAlpha > 0.005 {
+            let expScaleX: CGFloat = 0.95 + 0.05 * expandFrac
+            let pivotX = pillRect.midX
+            ctx.saveGState()
+            ctx.addPath(pillPath)
+            ctx.clip()
+            ctx.setAlpha(expAlpha)
+            ctx.translateBy(x: pivotX, y: bounds.midY)
+            ctx.scaleBy(x: expScaleX, y: 1.0)
+            ctx.translateBy(x: -pivotX, y: -bounds.midY)
+            ctx.interpolationQuality = .high
+            ctx.draw(tr.expandedImage, in: bounds)
+            ctx.restoreGState()
+        }
+
+        // Subtle luminous accent rim pulse during mid-flight (fades cleanly to 0 before landing!)
+        let rimEnv = smoothstep(0.05, 0.35, ef) * (1.0 - smoothstep(0.68, 0.98, ef))
+        let rimAlpha = rimEnv * (tr.opening ? 0.58 : 0.42)
+        if rimAlpha > 0.01 {
+            let strokeRect = pillRect.insetBy(dx: 0.5, dy: 0.5)
+            let strokePath = CGPath(roundedRect: strokeRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+            ctx.saveGState()
+            ctx.setStrokeColor(tr.accent.withAlphaComponent(rimAlpha).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.addPath(strokePath)
+            ctx.strokePath()
+            ctx.restoreGState()
         }
     }
 
@@ -2088,10 +3341,14 @@ final class CockpitView: NSView {
         }
     }
 
-    // MARK: - Panel 5: Network Sparkline + Tailscale/VPN/Proxy Dots
+    // MARK: - Panel 5: Network Sparkline + Tailscale/VPN/Proxy Dots (Splits 70/30 with AirPods Battery when connected)
     private func drawNetworkPanel(ctx: CGContext, rect: NSRect) {
-        let padX: CGFloat = 7
-        let innerW = rect.width - padX * 2
+        let isSplitForAirPods = (connectedAirPodsName != nil)
+        let splitX = isSplitForAirPods ? floor(rect.minX + rect.width * 0.70) : rect.maxX
+        let netRect = NSRect(x: rect.minX, y: rect.minY, width: splitX - rect.minX, height: rect.height)
+
+        let padX: CGFloat = isSplitForAirPods ? 5.5 : 7.0
+        let innerW = max(24.0, netRect.width - padX * 2)
 
         let downColor = NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0)
         let upColor = NSColor(calibratedRed: 0.68, green: 0.54, blue: 0.99, alpha: 1.0)
@@ -2099,18 +3356,23 @@ final class CockpitView: NSView {
         let downStr = "↓" + formatSpeedCompact(metrics.netDownBps)
         let upStr = "↑" + formatSpeedCompact(metrics.netUpBps)
 
-        drawText(downStr, at: NSPoint(x: rect.minX + padX, y: 16.5), size: 9.0, weight: .semibold, color: downColor, mono: true)
-        drawText(upStr, at: NSPoint(x: rect.minX + padX + 57, y: 16.5), size: 9.0, weight: .semibold, color: upColor, mono: true)
+        let speedFontSize: CGFloat = isSplitForAirPods ? 8.3 : 9.0
+        drawText(downStr, at: NSPoint(x: netRect.minX + padX, y: 16.5), size: speedFontSize, weight: .semibold, color: downColor, mono: true)
+        drawText(upStr, at: NSPoint(x: netRect.minX + padX + (isSplitForAirPods ? 45.0 : 57.0), y: 16.5), size: speedFontSize, weight: .semibold, color: upColor, mono: true)
 
         // Status indicator dots on top-right (only bright when active)
-        var dotX = rect.maxX - padX
+        var dotX = netRect.maxX - padX
+        let minPillX = netRect.minX + padX + (isSplitForAirPods ? 86.0 : 108.0)
         let indicators: [(Bool, String, NSColor)] = [
             (metrics.proxyActive, "P", NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.20, alpha: 1.0)),
             (metrics.vpnActive, "V", NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.54, alpha: 1.0)),
             (metrics.tailscaleActive, "T", NSColor(calibratedRed: 0.24, green: 0.78, blue: 0.98, alpha: 1.0))
         ]
+        let pillW: CGFloat = isSplitForAirPods ? 10.5 : 13.0
+        let pillStep: CGFloat = isSplitForAirPods ? 12.5 : 16.0
         for (active, tag, color) in indicators where active {
-            let pillRect = CGRect(x: dotX - 13, y: 17, width: 13, height: 10)
+            if dotX - pillW < minPillX { break }
+            let pillRect = CGRect(x: dotX - pillW, y: 17, width: pillW, height: 10)
             let path = CGPath(roundedRect: pillRect, cornerWidth: 3, cornerHeight: 3, transform: nil)
             ctx.saveGState()
             ctx.setFillColor(color.withAlphaComponent(0.22).cgColor)
@@ -2121,8 +3383,8 @@ final class CockpitView: NSView {
             ctx.addPath(path)
             ctx.strokePath()
             ctx.restoreGState()
-            drawText(tag, at: NSPoint(x: pillRect.minX + 3.5, y: 16.8), size: 7.5, weight: .bold, color: color)
-            dotX -= 16
+            drawTextCentered(tag, centerX: pillRect.midX, y: 16.8, size: isSplitForAirPods ? 6.8 : 7.5, weight: .bold, color: color)
+            dotX -= pillStep
         }
 
         // Dynamic auto-scaled dual sparkline
@@ -2130,15 +3392,137 @@ final class CockpitView: NSView {
             128 * 1024.0, // 128 KB/s floor so idle noise stays flat
             max(metrics.netDownHistory.max() ?? 0, metrics.netUpHistory.max() ?? 0)
         )
-        let sparkRect = CGRect(x: rect.minX + padX, y: 3, width: innerW, height: 11)
+        let sparkRect = CGRect(x: netRect.minX + padX, y: 3, width: innerW, height: 11)
         drawSparkline(ctx: ctx, values: metrics.netDownHistory, maxValue: peakVal, rect: sparkRect, strokeColor: downColor, fillAlpha: 0.22)
         drawSparkline(ctx: ctx, values: metrics.netUpHistory, maxValue: peakVal, rect: sparkRect, strokeColor: upColor, fillAlpha: 0.14)
+
+        // Right 30%: Compact AirPods Battery Readout (tap to open 60 FPS rotating AirPods Pro 2 toast!)
+        if isSplitForAirPods {
+            drawDivider(ctx: ctx, x: splitX, height: rect.height)
+            let apRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
+            drawCompactAirPodsSlot(ctx: ctx, rect: apRect)
+        }
     }
 
-    // MARK: - Panel 6: Live Dynamic Island Audio Waveform (when playing) or Clock (when idle)
+    private func drawCompactAirPodsSlot(ctx: CGContext, rect: NSRect) {
+        let padX: CGFloat = 4.5
+        let bat = connectedAirPodsBattery
+        let leftPct = bat?.left.map { parsePercentInt($0) }
+        let rightPct = bat?.right.map { parsePercentInt($0) }
+        let mainPct = bat?.main.map { parsePercentInt($0) }
+        let casePct = bat?.caseLevel.map { parsePercentInt($0) }
+
+        // Buds percentage: display the lower of L/R so you never get surprised by a draining bud
+        let budsPct: Int?
+        if let l = leftPct, let r = rightPct {
+            budsPct = min(l, r)
+        } else {
+            budsPct = leftPct ?? rightPct ?? mainPct
+        }
+
+        func batteryTint(_ pct: Int?) -> NSColor {
+            guard let p = pct else { return NSColor(calibratedWhite: 0.65, alpha: 1.0) }
+            if p < 18 { return NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: 1.0) }
+            if p < 36 { return NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: 1.0) }
+            return NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 1.0)
+        }
+
+        let budsColor = batteryTint(budsPct)
+        let budsText = budsPct.map { "\($0)%" } ?? "--"
+
+        // Row 1: AirPods Pro icon + Buds %
+        if let icon = cachedTintedSymbol("airpodspro", pointSize: 9.0, color: NSColor(calibratedRed: 0.32, green: 0.84, blue: 0.99, alpha: 1.0)) {
+            let sz = icon.size
+            icon.draw(in: NSRect(x: rect.minX + padX, y: 16.5 + (10.0 - sz.height) / 2.0, width: sz.width, height: sz.height))
+        }
+        drawTextRight(budsText, rightX: rect.maxX - padX, y: 16.2, size: 9.2, weight: .bold, color: budsColor, mono: true)
+
+        // Row 2: Case icon + Case % (when case reports), otherwise sleek buds battery bar
+        if let cPct = casePct {
+            let cColor = batteryTint(cPct)
+            if let cIcon = cachedTintedSymbol("airpodspro.chargingcase.wireless.fill", pointSize: 8.2, color: NSColor(calibratedWhite: 0.62, alpha: 1.0)) {
+                let sz = cIcon.size
+                cIcon.draw(in: NSRect(x: rect.minX + padX + 1.0, y: 3.5 + (9.5 - sz.height) / 2.0, width: sz.width, height: sz.height))
+            }
+            drawTextRight("\(cPct)%", rightX: rect.maxX - padX, y: 3.5, size: 8.4, weight: .semibold, color: cColor.withAlphaComponent(0.90), mono: true)
+        } else {
+            let frac = CGFloat(budsPct ?? 0) / 100.0
+            let barRect = CGRect(x: rect.minX + padX, y: 5.5, width: max(14, rect.width - padX * 2), height: 4.5)
+            drawRoundedBar(ctx: ctx, rect: barRect, fraction: frac, fillColor: budsColor)
+        }
+    }
+
+    // MARK: - Panel 6: Live Dynamic Island Audio Waveform (album-tinted) / Track-Change Art Showcase / Clock
     private func drawClockPanel(ctx: CGContext, rect: NSRect) {
+        let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        if let art = homeArtFlashImage, homeArtFlashStart > 0 {
+            let dt = now - homeArtFlashStart
+            let total = Self.homeArtFlashDuration
+            if dt >= 0 && dt < total {
+                let fadeInDur = 0.32
+                let fadeOutDur = 0.40
+                let artAlpha: CGFloat
+                let scale: CGFloat
+                if dt < fadeInDur {
+                    let p = CGFloat(dt / fadeInDur)
+                    artAlpha = p * p * (3.0 - 2.0 * p)
+                    let easeOut = 1.0 - pow(1.0 - p, 3.0)
+                    scale = 0.82 + 0.18 * easeOut
+                } else if dt > (total - fadeOutDur) {
+                    let p = CGFloat((dt - (total - fadeOutDur)) / fadeOutDur)
+                    let smooth = p * p * (3.0 - 2.0 * p)
+                    artAlpha = 1.0 - smooth
+                    scale = 1.0 - 0.14 * smooth
+                } else {
+                    artAlpha = 1.0
+                    scale = 1.0
+                }
+
+                // Crossfade smoothly from/to the live album-tinted waveform underneath
+                if isAudioPlaying && artAlpha < 0.99 {
+                    drawDynamicIslandWaveform(ctx: ctx, rect: rect, masterAlpha: 1.0 - artAlpha)
+                }
+
+                // Centered 26x26pt rounded album art with soft album-colored OLED glow halo
+                let accent = resolvedMediaAccent(at: now)
+                let artDim: CGFloat = 25.0 * scale
+                let artRect = CGRect(
+                    x: rect.midX - artDim / 2.0,
+                    y: rect.midY - artDim / 2.0,
+                    width: artDim,
+                    height: artDim
+                )
+                let artPath = CGPath(roundedRect: artRect, cornerWidth: 5.0 * scale, cornerHeight: 5.0 * scale, transform: nil)
+
+                ctx.saveGState()
+                ctx.setShadow(offset: .zero, blur: 5.0, color: accent.withAlphaComponent(0.55 * artAlpha).cgColor)
+                ctx.setFillColor(NSColor.black.withAlphaComponent(artAlpha).cgColor)
+                ctx.addPath(artPath)
+                ctx.fillPath()
+                ctx.restoreGState()
+
+                ctx.saveGState()
+                ctx.addPath(artPath)
+                ctx.clip()
+                art.draw(in: artRect, from: .zero, operation: .sourceOver, fraction: artAlpha)
+                ctx.restoreGState()
+
+                ctx.saveGState()
+                ctx.setStrokeColor(accent.withAlphaComponent(0.65 * artAlpha).cgColor)
+                ctx.setLineWidth(0.85)
+                ctx.addPath(artPath)
+                ctx.strokePath()
+                if metrics.keepAwakeActive {
+                    ctx.setFillColor(NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: 1.0).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: rect.maxX - 9, y: rect.maxY - 8, width: 4, height: 4))
+                }
+                ctx.restoreGState()
+                return
+            }
+        }
+
         if isAudioPlaying {
-            drawDynamicIslandWaveform(ctx: ctx, rect: rect)
+            drawDynamicIslandWaveform(ctx: ctx, rect: rect, masterAlpha: 1.0)
             return
         }
 
@@ -2154,9 +3538,9 @@ final class CockpitView: NSView {
         }
     }
 
-    private func drawDynamicIslandWaveform(ctx: CGContext, rect: NSRect) {
+    private func drawDynamicIslandWaveform(ctx: CGContext, rect: NSRect, masterAlpha: CGFloat = 1.0) {
         let count = waveformBands.count
-        guard count > 0 else { return }
+        guard count > 0, masterAlpha > 0.01 else { return }
 
         let barW: CGFloat = 4.5
         let gap: CGFloat = 4.5
@@ -2166,7 +3550,23 @@ final class CockpitView: NSView {
         let minH: CGFloat = 4.5
         let maxH: CGFloat = 22.0
 
-        let palette = Self.waveformPalette
+        // Match Media Overlay's album-art dynamic accent palette whenever a track's artwork color is active!
+        let palette: [NSColor]
+        if mediaAccentHadArt {
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            let accent = resolvedMediaAccent(at: now)
+            var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.90, baseA: CGFloat = 1.0
+            (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
+            let shifts: [CGFloat] = [-0.075, -0.045, -0.015, 0.015, 0.045, 0.075]
+            palette = shifts.map { shift in
+                var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
+                if h < 0 { h += 1.0 }
+                return NSColor(calibratedHue: h, saturation: min(0.92, max(0.60, baseS + 0.04)), brightness: min(1.0, max(0.84, baseV + 0.04)), alpha: 1.0)
+            }
+        } else {
+            palette = Self.waveformPalette
+        }
+
         ctx.saveGState()
         for i in 0..<count {
             let level = CGFloat(min(1.0, max(0.0, waveformBands[i])))
@@ -2176,7 +3576,7 @@ final class CockpitView: NSView {
             let barRect = CGRect(x: x, y: y, width: barW, height: h)
             let path = CGPath(roundedRect: barRect, cornerWidth: barW / 2.0, cornerHeight: barW / 2.0, transform: nil)
             let baseColor = palette[i % palette.count]
-            let alpha = 0.55 + 0.45 * level
+            let alpha = (0.55 + 0.45 * level) * masterAlpha
             ctx.setFillColor(baseColor.withAlphaComponent(alpha).cgColor)
             ctx.addPath(path)
             ctx.fillPath()
@@ -3134,11 +4534,195 @@ final class CockpitView: NSView {
         drawTextCentered(label, centerX: bounds.midX, y: 8.5, size: 10, weight: .bold, color: textColor)
     }
 
-    // MARK: - Interactive Long-Press Media Overlay
+    // MARK: - Full-Width Command / Build Completion Flash (Emerald = OK, Coral = Failed)
+    private func drawCommandCompletionFlash(ctx: CGContext, ok: Bool, command: String, duration: String, elapsed: TimeInterval) {
+        let totalDuration: Double = 3.0
+        let t = min(totalDuration, max(0, elapsed))
+
+        let envelope: Double
+        if t < 0.22 {
+            envelope = t / 0.22
+        } else if t > 2.55 {
+            envelope = max(0.0, (totalDuration - t) / 0.45)
+        } else {
+            envelope = 1.0
+        }
+        let wave = 0.82 + 0.18 * sin(.pi * 2.0 * (t - 0.22) / 1.15 - .pi / 2.0)
+        let intensity = CGFloat(envelope * wave)
+
+        let edgeColor: CGColor
+        let midColor: CGColor
+        let hairlineColor: CGColor
+        let textColor: NSColor
+        if ok {
+            edgeColor = NSColor(calibratedRed: 0.05, green: 0.60, blue: 0.36, alpha: 0.72 * intensity).cgColor
+            midColor  = NSColor(calibratedRed: 0.14, green: 0.86, blue: 0.54, alpha: 0.92 * intensity).cgColor
+            hairlineColor = NSColor(calibratedRed: 0.56, green: 1.0, blue: 0.80, alpha: 0.92 * intensity).cgColor
+            textColor = NSColor(calibratedRed: 0.76, green: 1.0, blue: 0.88, alpha: CGFloat(envelope))
+        } else {
+            edgeColor = NSColor(calibratedRed: 0.78, green: 0.12, blue: 0.16, alpha: 0.76 * intensity).cgColor
+            midColor  = NSColor(calibratedRed: 0.98, green: 0.28, blue: 0.26, alpha: 0.94 * intensity).cgColor
+            hairlineColor = NSColor(calibratedRed: 1.0, green: 0.64, blue: 0.60, alpha: 0.92 * intensity).cgColor
+            textColor = NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.78, alpha: CGFloat(envelope))
+        }
+
+        ctx.saveGState()
+        if let grad = CGGradient(colorsSpace: Self.rgbColorSpace, colors: [edgeColor, midColor, edgeColor] as CFArray, locations: [0.0, 0.5, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: bounds.minX, y: bounds.midY),
+                end: CGPoint(x: bounds.maxX, y: bounds.midY),
+                options: []
+            )
+        }
+        ctx.setFillColor(hairlineColor)
+        ctx.fill(CGRect(x: 0, y: bounds.height - 1.5, width: bounds.width, height: 1.5))
+        ctx.restoreGState()
+
+        let cleanCmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cmdLabel = cleanCmd.isEmpty ? "COMMAND" : String(cleanCmd.prefix(34)).uppercased()
+        let statusWord = ok ? "DONE" : "FAILED"
+        let icon = ok ? "✓" : "✕"
+        let durSuffix = duration.isEmpty ? "" : "  ·  \(duration)"
+        let label = "\(icon)  \(cmdLabel) \(statusWord)\(durSuffix)"
+
+        let textW = (label as NSString).size(withAttributes: [.font: Self.cachedFont(size: 10, weight: .bold, mono: false)]).width
+        let pillW: CGFloat = min(bounds.width - 40, max(220, ceil(textW) + 30))
+        let pillRect = CGRect(x: bounds.midX - pillW / 2.0, y: 5, width: pillW, height: 20)
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(NSColor.black.withAlphaComponent(0.62 * CGFloat(envelope)).cgColor)
+        ctx.addPath(pillPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        drawTextCentered(label, centerX: bounds.midX, y: 8.5, size: 10, weight: .bold, color: textColor)
+    }
+
+    // MARK: - 60 FPS Rotating AirPods Pro 2 Battery Toast (iOS-Style Dynamic Island OLED Card)
+    private func airPodsToastCardRect(name: String, battery: BluetoothBatteryInfo?) -> CGRect {
+        let nameW = measureTextWidth(String(name.prefix(24)), size: 10.5, weight: .semibold)
+        var chipsCount = 0
+        if let b = battery {
+            if b.left != nil { chipsCount += 1 }
+            if b.right != nil { chipsCount += 1 }
+            if b.caseLevel != nil { chipsCount += 1 }
+            if chipsCount == 0 && b.main != nil { chipsCount = 1 }
+        }
+        let animSlotW: CGFloat = 68.0
+        let chipsW: CGFloat = chipsCount > 0 ? (CGFloat(chipsCount) * 74.0 + 14.0) : 0.0
+        let cardW = min(bounds.width - 24.0, max(280.0, animSlotW + max(108.0, nameW) + chipsW + 26.0))
+        return CGRect(x: floor((bounds.width - cardW) / 2.0), y: 1.0, width: cardW, height: bounds.height - 2.0)
+    }
+
+    private func drawAirPodsBatteryToast(ctx: CGContext, name: String, battery: BluetoothBatteryInfo?, elapsed: TimeInterval) {
+        let cardRect = airPodsToastCardRect(name: name, battery: battery)
+        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 9.0, cornerHeight: 9.0, transform: nil)
+        let fadeIn = CGFloat(min(1.0, max(0.0, elapsed / 0.22)))
+        let alpha = fadeIn * fadeIn * (3.0 - 2.0 * fadeIn)
+
+        // Frosted dark OLED card with subtle ambient top sheen
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(calibratedWhite: 0.085, alpha: alpha).cgColor)
+        ctx.addPath(cardPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.32, green: 0.82, blue: 0.99, alpha: 0.34 * alpha).cgColor)
+        ctx.setLineWidth(0.85)
+        ctx.addPath(cardPath)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        // Left: 60 FPS Realistic Rotating AirPods Pro 2 + MagSafe Case (cropped zero-copy from sprite sheet!)
+        let spriteRect = CGRect(x: cardRect.minX + 10.0, y: cardRect.minY, width: 56.0, height: 28.0)
+        if let sheet = airpodsSpriteSheet {
+            let frameIdx = Int(max(0, elapsed) * 60.0) % Self.airpodsTotalFrames
+            let col = frameIdx % Self.airpodsSheetCols
+            let row = frameIdx / Self.airpodsSheetCols
+            // CGImage.cropping uses top-left pixel coordinates; our sheet rows are top-down!
+            let cropRect = CGRect(
+                x: col * Self.airpodsFrameW,
+                y: row * Self.airpodsFrameH,
+                width: Self.airpodsFrameW,
+                height: Self.airpodsFrameH
+            )
+            if let frameImg = sheet.cropping(to: cropRect) {
+                ctx.saveGState()
+                ctx.setAlpha(alpha)
+                ctx.interpolationQuality = .high
+                ctx.draw(frameImg, in: spriteRect)
+                ctx.restoreGState()
+            }
+        } else if let fallback = cachedTintedSymbol("airpodspro", pointSize: 16.0, color: .white) {
+            let sz = fallback.size
+            fallback.draw(in: NSRect(x: spriteRect.midX - sz.width / 2, y: spriteRect.midY - sz.height / 2, width: sz.width, height: sz.height))
+        }
+
+        // Middle: Device Name + Green Connected Status
+        let textX = spriteRect.maxX + 8.0
+        let displayName = truncateText(name, maxWidth: 160.0, size: 10.2, weight: .semibold)
+        drawText(displayName, at: NSPoint(x: textX, y: 14.5), size: 10.2, weight: .semibold, color: NSColor.white.withAlphaComponent(alpha))
+
+        let green = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: alpha)
+        ctx.saveGState()
+        ctx.setFillColor(green.cgColor)
+        ctx.fillEllipse(in: CGRect(x: textX, y: 6.2, width: 4.5, height: 4.5))
+        ctx.restoreGState()
+        drawText("CONNECTED", at: NSPoint(x: textX + 7.5, y: 3.8), size: 7.5, weight: .bold, color: NSColor(calibratedWhite: 0.60, alpha: alpha), mono: true)
+
+        // Right: Sleek Mini Battery Chips (L / R / Case) with live color-coded fill bars
+        var chips: [(label: String, pctStr: String, pctVal: Int)] = []
+        if let b = battery {
+            if let l = b.left { chips.append(("L", l, parsePercentInt(l))) }
+            if let r = b.right { chips.append(("R", r, parsePercentInt(r))) }
+            if let c = b.caseLevel { chips.append(("CASE", c, parsePercentInt(c))) }
+            if chips.isEmpty, let m = b.main { chips.append(("BAT", m, parsePercentInt(m))) }
+        }
+
+        if !chips.isEmpty {
+            let chipW: CGFloat = 68.0
+            let chipGap: CGFloat = 5.0
+            let totalW = CGFloat(chips.count) * chipW + CGFloat(chips.count - 1) * chipGap
+            var cx = cardRect.maxX - 10.0 - totalW
+
+            for chip in chips {
+                let cr = CGRect(x: cx, y: 4.0, width: chipW, height: 22.0)
+                let cp = CGPath(roundedRect: cr, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+                let fillCol: NSColor
+                if chip.pctVal < 18 {
+                    fillCol = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: alpha)
+                } else if chip.pctVal < 36 {
+                    fillCol = NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: alpha)
+                } else {
+                    fillCol = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: alpha)
+                }
+
+                ctx.saveGState()
+                ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: alpha).cgColor)
+                ctx.addPath(cp)
+                ctx.fillPath()
+                ctx.restoreGState()
+
+                // Top row: Tag + Percentage
+                drawText(chip.label, at: NSPoint(x: cr.minX + 5.0, y: cr.minY + 10.5), size: 7.4, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: alpha), mono: true)
+                drawTextRight(chip.pctStr, rightX: cr.maxX - 5.0, y: cr.minY + 10.0, size: 8.4, weight: .bold, color: NSColor.white.withAlphaComponent(alpha), mono: true)
+
+                // Bottom micro battery progress bar
+                let barR = CGRect(x: cr.minX + 5.0, y: cr.minY + 4.0, width: cr.width - 10.0, height: 3.6)
+                drawRoundedBar(ctx: ctx, rect: barR, fraction: CGFloat(chip.pctVal) / 100.0, fillColor: fillCol)
+
+                cx += chipW + chipGap
+            }
+        }
+    }
+
+    private func parsePercentInt(_ raw: String) -> Int {
+        let digits = raw.filter { $0.isNumber }
+        return min(100, max(0, Int(digits) ?? 0))
+    }
+
+    // MARK: - Interactive Long-Press Media Overlay (Spotify-iOS Meta Swipe + 360pt Interactive Lyrics + Modern Scrubber)
     private struct MediaOverlayRects {
-        let prev: NSRect
         let playPause: NSRect
-        let next: NSRect
         let meta: NSRect
         let lyrics: NSRect
         let scrubberHit: NSRect
@@ -3156,39 +4740,37 @@ final class CockpitView: NSView {
         let btnH: CGFloat = h - 4
         let btnY: CGFloat = 2
 
-        let prevR = NSRect(x: padX, y: btnY, width: 48, height: btnH)
-        let playR = NSRect(x: prevR.maxX + 4, y: btnY, width: 54, height: btnH)
-        let nextR = NSRect(x: playR.maxX + 4, y: btnY, width: 48, height: btnH)
+        let playR = NSRect(x: padX, y: btnY, width: 48, height: btnH)
 
-        let closeW: CGFloat = 38
+        let closeW: CGFloat = 36
         let closeR = NSRect(x: rect.width - padX - closeW, y: btnY, width: closeW, height: btnH)
 
         let showLyrics = hasActiveSyncedLyrics
-        let metaX = nextR.maxX + 10
+        let metaX = playR.maxX + 8
         let metaW: CGFloat = showLyrics
-            ? min(214, max(150, rect.width * 0.213))
-            : min(256, max(160, rect.width * 0.255))
+            ? min(224, max(160, rect.width * 0.223))
+            : min(268, max(170, rect.width * 0.267))
         let metaR = NSRect(x: metaX, y: 0, width: metaW, height: h)
 
         let lyricsR: NSRect
         let scrubAreaX: CGFloat
         if showLyrics {
             let lyricsX = metaR.maxX + 8
-            let availableAfterMeta = max(260, closeR.minX - lyricsX - 10)
-            let lyricsW = min(304, max(150, floor(availableAfterMeta * 0.545)))
+            let availableAfterMeta = max(300, closeR.minX - lyricsX - 10)
+            let lyricsW = min(360, max(180, floor(availableAfterMeta * 0.55)))
             lyricsR = NSRect(x: lyricsX, y: btnY, width: lyricsW, height: btnH)
-            scrubAreaX = lyricsR.maxX + 8
+            scrubAreaX = lyricsR.maxX + 10
         } else {
             lyricsR = .zero
             scrubAreaX = metaR.maxX + 10
         }
 
-        let scrubAreaW = max(120, closeR.minX - scrubAreaX - 10)
+        let scrubAreaW = max(140, closeR.minX - scrubAreaX - 10)
         let scrubHit = NSRect(x: scrubAreaX, y: 0, width: scrubAreaW, height: h)
 
         let timeLabelW: CGFloat = 34
-        let trackX = scrubAreaX + timeLabelW + 6
-        let trackW = max(40, scrubAreaW - (timeLabelW + 6) * 2)
+        let trackX = scrubAreaX + timeLabelW + 7
+        let trackW = max(56, scrubAreaW - (timeLabelW + 7) * 2)
         let trackR = CGRect(x: trackX, y: h / 2.0 - 4.0, width: trackW, height: 8.0)
 
         // Universal scrub controls: [-10s]  [◄ ───●─── ►]  [+10s]
@@ -3199,9 +4781,7 @@ final class CockpitView: NSView {
         let jogTrackR = CGRect(x: jogHitR.minX + 18, y: h / 2.0 - 3.5, width: max(40, jogHitR.width - 36), height: 7.0)
 
         return MediaOverlayRects(
-            prev: prevR,
             playPause: playR,
-            next: nextR,
             meta: metaR,
             lyrics: lyricsR,
             scrubberHit: scrubHit,
@@ -3221,14 +4801,11 @@ final class CockpitView: NSView {
 
     private func drawMediaOverlay(ctx: CGContext, dirtyRect: NSRect) {
         let r = mediaOverlayRects(for: bounds)
-        let accent = NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.56, alpha: 1.0)
-        let cyan = NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0)
         let nowTime = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        let accent = resolvedMediaAccent(at: nowTime)
+        let cyan = NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0)
 
-        // Transport Buttons: Prev · Play/Pause · Next (skip when only lyrics/scrubber/meta is dirty!)
-        if dirtyRect.intersects(r.prev) {
-            drawMediaButton(ctx: ctx, rect: r.prev, symbol: "backward.fill", pressed: mediaPressedButton == .prev, accent: nil)
-        }
+        // Play/Pause Button (tinted with dynamic album-art accent)
         if dirtyRect.intersects(r.playPause) {
             drawMediaButton(
                 ctx: ctx,
@@ -3238,13 +4815,31 @@ final class CockpitView: NSView {
                 accent: accent
             )
         }
-        if dirtyRect.intersects(r.next) {
-            drawMediaButton(ctx: ctx, rect: r.next, symbol: "forward.fill", pressed: mediaPressedButton == .next, accent: nil)
-        }
 
         // Track Metadata: [26x26 Album Cover]  [Marquee Title / Artist]  [24x24 Playing App Logo]
+        // Supports Spotify-iOS horizontal swipe left/right for Next / Previous track!
         if dirtyRect.intersects(r.meta) {
             let textRect = mediaTextClipRect(metaRect: r.meta)
+            let dragX = metaSwipeOffsetX
+            let dragAlpha: CGFloat = max(0.35, 1.0 - abs(dragX) / 72.0)
+
+            ctx.saveGState()
+            ctx.clip(to: r.meta)
+
+            // Draw directional Spotify-iOS hint behind/beside swiped metadata
+            if abs(dragX) >= 10.0 {
+                let armed = (metaSwipeArmedDir != 0)
+                let hintColor = armed ? accent : NSColor(calibratedWhite: 0.56, alpha: 1.0)
+                if dragX < 0 {
+                    drawTextRight("NEXT ›", rightX: r.meta.maxX - 3, y: 9.5, size: 8.5, weight: .bold, color: hintColor, mono: true)
+                } else {
+                    drawText("‹ PREV", at: NSPoint(x: r.meta.minX + 3, y: 9.5), size: 8.5, weight: .bold, color: hintColor, mono: true)
+                }
+            }
+
+            if dragX != 0 {
+                ctx.translateBy(x: dragX, y: 0)
+            }
 
             if let art = mediaState.artwork {
                 let artSize: CGFloat = 26
@@ -3253,11 +4848,11 @@ final class CockpitView: NSView {
                 ctx.saveGState()
                 ctx.addPath(artPath)
                 ctx.clip()
-                art.draw(in: artRect)
+                art.draw(in: artRect, from: .zero, operation: .sourceOver, fraction: dragAlpha)
                 ctx.restoreGState()
 
                 ctx.saveGState()
-                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.22).cgColor)
+                ctx.setStrokeColor(accent.withAlphaComponent(0.32 * dragAlpha).cgColor)
                 ctx.setLineWidth(0.75)
                 ctx.addPath(artPath)
                 ctx.strokePath()
@@ -3267,7 +4862,7 @@ final class CockpitView: NSView {
             if let appLogo = mediaState.appIcon {
                 let logoSize: CGFloat = 24
                 let logoRect = CGRect(x: r.meta.maxX - logoSize, y: (bounds.height - logoSize) / 2.0, width: logoSize, height: logoSize)
-                appLogo.draw(in: logoRect)
+                appLogo.draw(in: logoRect, from: .zero, operation: .sourceOver, fraction: dragAlpha)
             }
 
             let elapsedSinceOpen = max(0, nowTime - mediaOverlayStartTime)
@@ -3278,7 +4873,7 @@ final class CockpitView: NSView {
                 y: 15.5,
                 size: 10.5,
                 weight: .semibold,
-                color: .white,
+                color: NSColor.white.withAlphaComponent(dragAlpha),
                 elapsed: elapsedSinceOpen
             )
             drawMarqueeText(
@@ -3288,14 +4883,15 @@ final class CockpitView: NSView {
                 y: 3.5,
                 size: 8.5,
                 weight: .medium,
-                color: NSColor(calibratedWhite: 0.56, alpha: 1.0),
+                color: NSColor(calibratedWhite: 0.56, alpha: dragAlpha),
                 elapsed: elapsedSinceOpen
             )
+            ctx.restoreGState()
         }
 
-        // Live Time-Synced Lyrics Pill (between song metadata and player scrubber when supported)
+        // Live Time-Synced Lyrics Pill (360pt interactive: swipe = prev/next line, hold + slide = sync nudge)
         if r.lyrics.width > 0, dirtyRect.intersects(r.lyrics), let lyrics = currentLyrics {
-            let curElapsed = currentPlaybackElapsed()
+            let curElapsed = currentLyricElapsed()
             drawMediaLyricsPill(ctx: ctx, rect: r.lyrics, lyrics: lyrics, elapsed: curElapsed, nowTime: nowTime, accent: accent)
         }
 
@@ -3322,20 +4918,16 @@ final class CockpitView: NSView {
                 )
                 drawText(formatMediaTime(mediaState.duration), at: NSPoint(x: r.scrubberTrack.maxX + 6, y: 9.5), size: 9.5, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
 
-                // Track + Filled Progress (Apple Touch Bar style progress scrubber)
-                drawRoundedBar(ctx: ctx, rect: r.scrubberTrack, fraction: frac, fillColor: accent)
-
-                // Apple-style vertical pill playhead indicator at current progress
-                let thumbX = r.scrubberTrack.minX + r.scrubberTrack.width * frac
-                let thumbW: CGFloat = isScrubbingMedia ? 5.5 : 4.0
-                let thumbH: CGFloat = isScrubbingMedia ? 22.0 : 18.0
-                let thumbRect = CGRect(x: thumbX - thumbW / 2.0, y: r.scrubberTrack.midY - thumbH / 2.0, width: thumbW, height: thumbH)
-                let thumbPath = CGPath(roundedRect: thumbRect, cornerWidth: thumbW / 2.0, cornerHeight: thumbW / 2.0, transform: nil)
-                ctx.saveGState()
-                ctx.setFillColor(NSColor.white.cgColor)
-                ctx.addPath(thumbPath)
-                ctx.fillPath()
-                ctx.restoreGState()
+                // Ultrathink-Inspired Lively Animated Micro-LED Matrix Scrubber (harmonized to album-art accent!)
+                drawUltrathinkMatrixScrubber(
+                    ctx: ctx,
+                    trackBounds: r.scrubberTrack,
+                    fraction: frac,
+                    accent: accent,
+                    nowTime: nowTime,
+                    isPlaying: mediaState.isPlaying,
+                    isScrubbing: isScrubbingMedia
+                )
             } else {
                 // Universal Interactive Scrub Controls: [-10s] [◄ ───●─── ►] [+10s]
                 drawMediaButton(ctx: ctx, rect: r.skipBack, symbol: "gobackward.10", pressed: mediaPressedButton == .skipBack, accent: nil)
@@ -3382,6 +4974,134 @@ final class CockpitView: NSView {
         if dirtyRect.intersects(r.close) {
             drawMediaButton(ctx: ctx, rect: r.close, symbol: "xmark", pressed: mediaPressedButton == .close, accent: nil)
         }
+    }
+
+    /// Ultrathink-inspired lively 3-row micro-LED matrix scrubber harmonized around the album-art accent color.
+    /// Body height is exactly 50% of the glowing playhead cursor height (9.5pt vs 19pt idle; 11pt vs 22pt scrubbing).
+    private func drawUltrathinkMatrixScrubber(
+        ctx: CGContext,
+        trackBounds: CGRect,
+        fraction: CGFloat,
+        accent: NSColor,
+        nowTime: CFAbsoluteTime,
+        isPlaying: Bool,
+        isScrubbing: Bool
+    ) {
+        let rows = 3
+        let cell: CGFloat = isScrubbing ? 2.6 : 2.3
+        let gapX: CGFloat = 1.45
+        let gapY: CGFloat = isScrubbing ? 1.6 : 1.3
+        let pitchX = cell + gapX
+        let pitchY = cell + gapY
+
+        let totalH = CGFloat(rows) * cell + CGFloat(rows - 1) * gapY
+        let startY = floor((bounds.height - totalH) / 2.0)
+        let cols = max(10, Int(floor((trackBounds.width + gapX) / pitchX)))
+        let usedW = CGFloat(cols) * cell + CGFloat(cols - 1) * gapX
+        let startX = trackBounds.minX + floor((trackBounds.width - usedW) / 2.0)
+        let thumbX = startX + usedW * fraction
+
+        // Extract base HSB from album-art accent and pre-compute 6 harmonized Ultrathink-style iridescent stops
+        var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.90, baseA: CGFloat = 1.0
+        (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
+
+        let hueShifts: [CGFloat] = [-0.095, -0.045, 0.0, 0.045, 0.095]
+        let litPalette: [(r: CGFloat, g: CGFloat, b: CGFloat)] = hueShifts.map { shift in
+            var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
+            if h < 0 { h += 1.0 }
+            let col = NSColor(calibratedHue: h, saturation: min(0.94, max(0.62, baseS + 0.06)), brightness: min(1.0, max(0.84, baseV + 0.06)), alpha: 1.0)
+            let rgb = col.usingColorSpace(.deviceRGB) ?? col
+            return (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+        }
+        // White-hot sparkle crest color (keeps subtle album tint)
+        let sparkCol = (NSColor(calibratedHue: baseH, saturation: 0.22, brightness: 1.0, alpha: 1.0).usingColorSpace(.deviceRGB) ?? .white)
+        let sparkRGB = (sparkCol.redComponent, sparkCol.greenComponent, sparkCol.blueComponent)
+
+        let t = isPlaying ? nowTime : (mediaOverlayStartTime + 0.8)
+
+        // Subtle OLED ambient under-glow behind the active played matrix
+        let playedW = max(0, thumbX - startX)
+        if playedW > 2.0 {
+            let glowRect = CGRect(x: startX, y: startY - 1.0, width: playedW, height: totalH + 2.0)
+            let glowPath = CGPath(roundedRect: glowRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(accent.withAlphaComponent(isScrubbing ? 0.16 : 0.10).cgColor)
+            ctx.addPath(glowPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // Draw crisp 4-row micro-LED lattice cells
+        ctx.saveGState()
+        for col in 0..<cols {
+            let cx = startX + CGFloat(col) * pitchX
+            let cellMidX = cx + cell * 0.5
+            let isPlayed = (cellMidX <= thumbX)
+            let distToHead = thumbX - cellMidX
+
+            for row in 0..<rows {
+                let cy = startY + CGFloat(row) * pitchY
+                let cellRect = CGRect(x: cx, y: cy, width: cell, height: cell)
+
+                if isPlayed {
+                    // Multi-harmonic kinetic wave + diagonal Ultrathink iridescent shimmer + digital sparkle
+                    let w1 = sin(Double(col) * 0.46 - t * 5.4 + Double(row) * 0.92)
+                    let w2 = sin(Double(col) * 0.25 + t * 3.1 - Double(row) * 1.48)
+                    let hashPhase = Double((col &* 37 &+ row &* 91) % 251) * 0.17
+                    let sparkle = sin(hashPhase + t * 6.8)
+
+                    // Leading-edge energy surge right behind the playhead cursor
+                    let headBoost = (distToHead >= 0 && distToHead < 18.0) ? (1.0 - Double(distToHead / 18.0)) * 0.42 : 0.0
+                    let scrubBoost = isScrubbing ? 0.18 : 0.0
+                    let energy = min(1.0, max(0.24, 0.52 + 0.26 * w1 + 0.16 * w2 + headBoost + scrubBoost))
+
+                    // Iridescent Ultrathink-style hue sweep across our harmonized album-art palette
+                    let waveNorm = (sin(Double(col) * 0.22 - t * 3.6 + Double(row) * 0.55) + 1.0) * 0.5
+                    let palIdx = min(litPalette.count - 1, max(0, Int(waveNorm * Double(litPalette.count))))
+
+                    if (sparkle > 0.89 && isPlaying) || (distToHead >= 0 && distToHead < 5.5) {
+                        // White-hot digital crest sparkle
+                        let a = CGFloat(min(1.0, energy + 0.22))
+                        ctx.setFillColor(red: sparkRGB.0, green: sparkRGB.1, blue: sparkRGB.2, alpha: a)
+                    } else {
+                        let p = litPalette[palIdx]
+                        ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: CGFloat(energy))
+                    }
+                    ctx.fill(cellRect)
+                } else {
+                    // Dormant standby matrix ahead of playhead with a faint traveling ghost scanline
+                    let ghost = sin(Double(col) * 0.30 - t * 2.4 + Double(row) * 0.8)
+                    if ghost > 0.72 && isPlaying {
+                        let p = litPalette[2]
+                        let ga = CGFloat(0.14 + (ghost - 0.72) * 0.40)
+                        ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: ga)
+                    } else {
+                        let baseGray: CGFloat = isScrubbing ? 0.18 : 0.13
+                        ctx.setFillColor(red: baseGray, green: baseGray, blue: baseGray, alpha: 1.0)
+                    }
+                    ctx.fill(cellRect)
+                }
+            }
+        }
+        ctx.restoreGState()
+
+        // Glowing luminous matrix frontier cursor at exact playback position (2x the matrix body height)
+        let cursorW: CGFloat = isScrubbing ? 4.8 : 3.4
+        let cursorH: CGFloat = isScrubbing ? 22.0 : 19.0
+        let clampedX = min(startX + usedW - cursorW * 0.3, max(startX + cursorW * 0.3, thumbX))
+        let cursorRect = CGRect(
+            x: clampedX - cursorW / 2.0,
+            y: bounds.height / 2.0 - cursorH / 2.0,
+            width: cursorW,
+            height: cursorH
+        )
+        let cursorPath = CGPath(roundedRect: cursorRect, cornerWidth: cursorW / 2.0, cornerHeight: cursorW / 2.0, transform: nil)
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: isScrubbing ? 8.5 : 5.5, color: accent.withAlphaComponent(isScrubbing ? 0.95 : 0.75).cgColor)
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.addPath(cursorPath)
+        ctx.fillPath()
+        ctx.restoreGState()
     }
 
     private func drawMediaButton(ctx: CGContext, rect: NSRect, symbol: String, pressed: Bool, accent: NSColor?) {
@@ -3436,16 +5156,16 @@ final class CockpitView: NSView {
         ctx.setFillColor(pillBg.cgColor)
         ctx.addPath(path)
         ctx.fillPath()
-        let borderAlpha: CGFloat = isScrubbingMedia ? 0.55 : (0.22 + 0.18 * pulse)
+        let borderAlpha: CGFloat = (isScrubbingMedia || isNudgingLyricsSync || lyricsSwipeHint != 0) ? 0.80 : (0.26 + 0.20 * pulse)
         ctx.setStrokeColor(accent.withAlphaComponent(borderAlpha).cgColor)
-        ctx.setLineWidth(0.75)
+        ctx.setLineWidth(isNudgingLyricsSync ? 1.15 : 0.75)
         ctx.addPath(path)
         ctx.strokePath()
         ctx.restoreGState()
 
         if let noteImg = cachedTintedSymbol("music.note", pointSize: 10.0, color: accent) {
             let sz = noteImg.size
-            let noteAlpha: CGFloat = isScrubbingMedia ? 1.0 : (0.85 + 0.15 * pulse)
+            let noteAlpha: CGFloat = (isScrubbingMedia || isNudgingLyricsSync) ? 1.0 : (0.85 + 0.15 * pulse)
             noteImg.draw(
                 in: NSRect(
                     x: rect.minX + 7.5,
@@ -3459,7 +5179,12 @@ final class CockpitView: NSView {
             )
         }
 
-        let clipRect = mediaLyricsTextClipRect(lyricsRect: rect)
+        var clipRect = mediaLyricsTextClipRect(lyricsRect: rect)
+        if isNudgingLyricsSync {
+            clipRect.size.width = max(40.0, clipRect.size.width - 74.0)
+        } else if lyricsSwipeHint != 0 {
+            clipRect.size.width = max(40.0, clipRect.size.width - 54.0)
+        }
         let baseY = rect.minY + 6.0
         let slideDist: CGFloat = 6.5
 
@@ -3546,6 +5271,36 @@ final class CockpitView: NSView {
                     color: NSColor(calibratedWhite: 1.0, alpha: dotsAlpha)
                 )
             }
+        }
+
+        // Interactive Lyrics Overlay Badges (Live Sync Nudge or Swipe-to-Jump-Line)
+        if isNudgingLyricsSync {
+            let offsetSec = currentLyricOffset()
+            let badgeText = String(format: "SYNC %+.1fs", offsetSec)
+            let badgeW: CGFloat = 68.0
+            let badgeRect = CGRect(x: rect.maxX - badgeW - 4.0, y: rect.minY + 4.0, width: badgeW, height: rect.height - 8.0)
+            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(accent.withAlphaComponent(0.28).cgColor)
+            ctx.addPath(badgePath)
+            ctx.fillPath()
+            ctx.setStrokeColor(accent.withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.addPath(badgePath)
+            ctx.strokePath()
+            ctx.restoreGState()
+            drawTextCentered(badgeText, centerX: badgeRect.midX, y: badgeRect.minY + 3.0, size: 8.0, weight: .bold, color: .white, mono: true)
+        } else if lyricsSwipeHint != 0 {
+            let hint = lyricsSwipeHint > 0 ? "NEXT ›" : "‹ PREV"
+            let badgeW: CGFloat = 48.0
+            let badgeRect = CGRect(x: rect.maxX - badgeW - 4.0, y: rect.minY + 4.0, width: badgeW, height: rect.height - 8.0)
+            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(accent.withAlphaComponent(0.24).cgColor)
+            ctx.addPath(badgePath)
+            ctx.fillPath()
+            ctx.restoreGState()
+            drawTextCentered(hint, centerX: badgeRect.midX, y: badgeRect.minY + 3.0, size: 8.0, weight: .bold, color: accent, mono: true)
         }
     }
 
@@ -3681,7 +5436,10 @@ final class CockpitView: NSView {
         let activeLitColor = isScrubbingMedia
             ? NSColor(calibratedRed: 0.82, green: 1.0, blue: 0.90, alpha: lineAlpha)
             : NSColor(calibratedWhite: 1.0, alpha: lineAlpha)
-        let glowColor = (isScrubbingMedia ? accent : NSColor.white).withAlphaComponent(0.36 * lineAlpha).cgColor
+        let glowBase = isScrubbingMedia
+            ? accent
+            : (accent.blended(withFraction: 0.55, of: .white) ?? .white)
+        let glowColor = glowBase.withAlphaComponent(0.42 * lineAlpha).cgColor
 
         let dimAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: dimColor]
         let sungAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sungColor]
@@ -3821,6 +5579,9 @@ final class CockpitView: NSView {
     }
 
     private func mediaSubtitleText() -> String {
+        if !mediaState.allArtists.isEmpty {
+            return mediaState.allArtists
+        }
         if !mediaState.artist.isEmpty {
             return mediaState.artist
         }
@@ -4255,8 +6016,25 @@ final class CockpitView: NSView {
         )
         view.mediaOverlayStartTime = CFAbsoluteTimeGetCurrent()
         view.currentLyrics = nil
+        view.updateMediaAccentForCurrentTrack(animate: false)
         view.activeHUD = .media
         saveFramed("media-overlay.png")
+
+        // 4a. Home Cockpit Track-Change Album Cover Flash + Album-Tinted Waveform + 70/30 AirPods Split
+        view.activeHUD = .none
+        view.isAudioPlaying = true
+        view.waveformBands = [0.68, 0.92, 0.56, 0.84, 0.42, 0.64]
+        view.connectedAirPodsName = "AirPods Pro"
+        view.connectedAirPodsBattery = BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "93%", right: "94%", caseLevel: "96%", main: nil)
+        saveFramed("cockpit-waveform-tinted.png")
+        view.homeArtFlashImage = sampleArt
+        view.homeArtFlashStart = CFAbsoluteTimeGetCurrent() - 1.0
+        saveFramed("cockpit-art-flash.png")
+        view.homeArtFlashImage = nil
+        view.homeArtFlashStart = 0
+        view.connectedAirPodsName = nil
+        view.connectedAirPodsBattery = nil
+        view.activeHUD = .media
 
         // 4b. Media Overlay with Live Time-Synced Lyrics (Spotify)
         let spotifyIcon: NSImage? = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.spotify.client")
@@ -4309,6 +6087,7 @@ final class CockpitView: NSView {
         view.activeLyricLineChangedAt = CFAbsoluteTimeGetCurrent()
         view.lyricTransitionStart = 0
         view.previousLyricText = nil
+        view.updateMediaAccentForCurrentTrack(animate: false)
         saveFramed("media-overlay-lyrics.png")
 
         // Mid-transition frame (~68% through Apple-style fade out -> fade in glide + rolling odometer 0:43 -> 0:44)
@@ -4327,9 +6106,23 @@ final class CockpitView: NSView {
         view.lyricTransitionStart = 0
         view.currentLyrics = nil
 
-        // 5. Eyes-Free Volume Slider HUD
+        // 5. Eyes-Free Volume & Keyboard Backlight Slider HUDs + Command Flashes + Rotating AirPods Pro 2 Toast
         view.activeHUD = .volume(value: 0.68, muted: false)
         saveFramed("slider-volume.png")
+        view.activeHUD = .keyboardBrightness(value: 0.54)
+        saveFramed("slider-keyboard.png")
+        view.activeHUD = .commandFlash(ok: true, command: "swift build", duration: "18s", startTime: CFAbsoluteTimeGetCurrent() - 1.1)
+        saveFramed("flash-cmd-ok.png")
+        view.activeHUD = .commandFlash(ok: false, command: "pytest", duration: "12s", startTime: CFAbsoluteTimeGetCurrent() - 1.1)
+        saveFramed("flash-cmd-fail.png")
+        view.airpodsSpriteSheet = Self.loadAirPodsSpriteSheet()
+        view.activeHUD = .airpodsToast(
+            name: "AirPods Pro",
+            battery: BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "93%", right: "94%", caseLevel: "96%", main: nil),
+            startTime: CFAbsoluteTimeGetCurrent() - 0.85
+        )
+        saveFramed("toast-airpods.png")
+        view.airpodsSpriteSheet = nil
 
         // 6. Expanded Live Telemetry Inspectors
         view.topCPUProcesses = [("swift-frontend", 64.2), ("WindowServer", 18.4), ("ghostty", 7.1)]

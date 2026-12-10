@@ -60,6 +60,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.audioSpectrumTap.nudgeWake()
         }
 
+        // Event-driven CoreAudio AirPods / Bluetooth battery toast (0 polling)
+        AudioController.shared.onOutputDeviceChanged = { [weak self] device, battery, showToast in
+            guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
+            if showToast {
+                if device.isAirPods {
+                    self.touchBarController.cockpitView.showAirPodsBatteryToast(
+                        deviceName: device.name,
+                        battery: battery,
+                        duration: 5.2
+                    )
+                } else {
+                    let badge = device.isBluetooth ? "BLUETOOTH" : "AUDIO OUT"
+                    let batText = battery?.formattedDetail ?? ""
+                    let detail = batText.isEmpty ? device.name : "\(device.name) · \(batText)"
+                    let accent = device.isBluetooth
+                        ? NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0)
+                        : NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.56, alpha: 1.0)
+                    self.touchBarController.cockpitView.showTransientToast(
+                        title: badge,
+                        detail: detail,
+                        accent: accent,
+                        duration: 3.2
+                    )
+                }
+            }
+        }
+        AudioController.shared.onAirPodsStatusChanged = { [weak self] name, battery in
+            self?.touchBarController.cockpitView.updateConnectedAirPods(name: name, battery: battery)
+        }
+        AudioController.shared.startDeviceObservers()
+
         // Initial sample + present Touch Bar
         sampleMetrics(includeSlowSensors: true)
         agentMonitor.poll(forceStats: true, inspectorOpen: false)
@@ -299,7 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - Coding Agent Turn-Complete Notification (Zero-Polling DistributedNotificationCenter)
+    // MARK: - Coding Agent & Build Completion Notifications (Zero-Polling DistributedNotificationCenter)
     private func setupAgentNotificationObserver() {
         DistributedNotificationCenter.default().addObserver(
             self,
@@ -308,22 +339,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleCommandDoneNotification(_:)),
+            name: Notification.Name("com.mebin.touchbarcockpit.cmdDone"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleAirPodsToastNotification(_:)),
+            name: Notification.Name("com.mebin.touchbarcockpit.airpodsToast"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
     }
 
     @objc private func handleAgentReadyNotification(_ notification: Notification) {
         guard !isPaused, !isScreenAsleep else { return }
         let agent = (notification.object as? String) ?? "Agent"
-        agentMonitor.markHookEvent(agentName: agent, waiting: true)
         DispatchQueue.main.async { [weak self] in
-            self?.touchBarController.triggerAgentFlash(agent: agent)
+            guard let self = self else { return }
+            let inTerminal = Self.isTerminalApp(NSWorkspace.shared.frontmostApplication)
+            let shouldPersist = !inTerminal
+            self.agentMonitor.markHookEvent(agentName: agent, waiting: shouldPersist)
+            self.touchBarController.triggerAgentFlash(agent: agent, persistBanner: shouldPersist)
         }
     }
 
-    // MARK: - Remote SSH Agent Alerts (Zero-Polling Authenticated Unix Socket)
+    @objc private func handleCommandDoneNotification(_ notification: Notification) {
+        guard !isPaused, !isScreenAsleep else { return }
+        let raw = (notification.object as? String) ?? "ok||Command"
+        let parts = raw.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        let ok = (parts.first.map(String.init)?.lowercased() ?? "ok") == "ok"
+        let duration = parts.count >= 2 ? String(parts[1]) : ""
+        let command = parts.count >= 3 ? String(parts[2]) : "Command"
+        DispatchQueue.main.async { [weak self] in
+            self?.touchBarController.triggerCommandFlash(ok: ok, command: command, duration: duration)
+        }
+    }
+
+    @objc private func handleAirPodsToastNotification(_ notification: Notification) {
+        guard !isPaused, !isScreenAsleep else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let cur = AudioController.shared.currentOutputDevice()
+            let name = (cur?.isAirPods == true) ? cur!.name : "AirPods Pro"
+            let bat = AudioController.shared.fetchBluetoothBatterySync(matching: "AirPods")
+            DispatchQueue.main.async {
+                self?.touchBarController.cockpitView.showAirPodsBatteryToast(
+                    deviceName: bat?.deviceName ?? name,
+                    battery: bat,
+                    duration: 5.2
+                )
+            }
+        }
+    }
+
+    // MARK: - Remote SSH Alerts (Zero-Polling Authenticated Unix Socket)
     private func setupRemoteAlertServer() {
         remoteAlertServer.onAgentReady = { [weak self] agent in
             guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
-            self.touchBarController.triggerAgentFlash(agent: agent)
+            let shouldPersist = !Self.isTerminalApp(NSWorkspace.shared.frontmostApplication)
+            self.touchBarController.triggerAgentFlash(agent: agent, persistBanner: shouldPersist)
+        }
+        remoteAlertServer.onCommandDone = { [weak self] ok, command, duration in
+            guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
+            self.touchBarController.triggerCommandFlash(ok: ok, command: command, duration: duration)
         }
         remoteAlertServer.start()
     }
@@ -449,7 +530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(summaryMenuItem)
         menu.addItem(.separator())
 
-        let hintItem = NSMenuItem(title: "2F: Vol · 3F: Bright · Long-Press: Media · Tap Fn: Pause/Resume", action: nil, keyEquivalent: "")
+        let hintItem = NSMenuItem(title: "2F: Vol · 3F: Bright · 4F: Kbd Light · Long-Press: Media · Fn: Pause", action: nil, keyEquivalent: "")
         hintItem.isEnabled = false
         menu.addItem(hintItem)
         menu.addItem(.separator())

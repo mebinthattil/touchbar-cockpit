@@ -22,6 +22,9 @@ chmod +x "$APP_DIR/Contents/MacOS/${APP_NAME}"
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
+if [[ -f "$ROOT_DIR/Resources/airpods_pro_2_sheet.png" ]]; then
+    cp "$ROOT_DIR/Resources/airpods_pro_2_sheet.png" "$APP_DIR/Contents/Resources/airpods_pro_2_sheet.png"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

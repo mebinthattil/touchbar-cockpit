@@ -65,6 +65,8 @@ final class AudioSpectrumTap {
     // re-arm when a new process outputs audio, the stream restarts, or playback resumes.
     private var suppressedSilentPIDs: Set<pid_t> = []
     private var suppressedAssertionIDs: Set<Int> = []
+    private var routeChangeCooldownUntil: CFAbsoluteTime = 0
+    private var routeListenerInstalled: Bool = false
 
     init() {
         ringBuffer = UnsafeMutablePointer<Float>.allocate(capacity: Self.ringMask + 1)
@@ -79,6 +81,34 @@ final class AudioSpectrumTap {
         realBuf = [Float](repeating: 0, count: Self.fftSize / 2)
         imagBuf = [Float](repeating: 0, count: Self.fftSize / 2)
         magnitudes = [Float](repeating: 0, count: Self.fftSize / 2)
+
+        installRouteChangeListener()
+    }
+
+    /// Tears down the CoreAudio Process Tap immediately on output-device switches (e.g., removing AirPods),
+    /// avoiding macOS `coreaudiod` CATap route-handover glitches and waiting 0.75s for the route/pause to settle.
+    private func installRouteChangeListener() {
+        guard !routeListenerInstalled else { return }
+        routeListenerInstalled = true
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            DispatchQueue.main
+        ) { [weak self] _, _ in
+            guard let self = self else { return }
+            self.routeChangeCooldownUntil = CFAbsoluteTimeGetCurrent() + 0.75
+            self.suppressedSilentPIDs.removeAll()
+            self.suppressedAssertionIDs.removeAll()
+            if self.isTapRunning {
+                self.stop()
+            }
+            self.activeOutputDeviceID = 0
+        }
     }
 
     deinit {
@@ -94,6 +124,10 @@ final class AudioSpectrumTap {
 
     // MARK: - Smart Idle-Gated Poll (Per-Process Output Tracking + Silence Auto-Teardown)
     func checkOutputActivity() {
+        // Wait for Bluetooth/Speaker route handover (and AirPods auto-pause) to fully settle before tapping
+        if CFAbsoluteTimeGetCurrent() < routeChangeCooldownUntil {
+            return
+        }
         let devID = Self.defaultOutputDeviceID()
         let activeOutPIDs = Self.runningOutputProcessPIDs()
 

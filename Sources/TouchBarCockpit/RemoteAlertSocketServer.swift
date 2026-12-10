@@ -23,6 +23,7 @@ final class RemoteAlertSocketServer {
     private var lastTriggerAgent: String = ""
 
     var onAgentReady: ((String) -> Void)?
+    var onCommandDone: ((_ ok: Bool, _ command: String, _ duration: String) -> Void)?
 
     init() {
         let home = NSHomeDirectory()
@@ -230,8 +231,25 @@ final class RemoteAlertSocketServer {
         let provided = Array(String(parts[1]).utf8)
         guard constantTimeEqual(provided, expectedTokenBytes) else { return }
 
-        let rawAgent = parts.count >= 3 ? String(parts[2]) : "SSH"
-        let agent = sanitizeAgentLabel(rawAgent)
+        let rawPayload = parts.count >= 3 ? String(parts[2]) : "SSH"
+
+        // Support remote build/command completion alerts: `v1 <token> cmd:ok:18s:cargo build`
+        if rawPayload.hasPrefix("cmd:") {
+            let sub = rawPayload.dropFirst(4).split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            let ok = (sub.first.map(String.init)?.lowercased() ?? "ok") == "ok"
+            let dur = sub.count >= 2 ? sanitizeLabel(String(sub[1]), maxLen: 10) : ""
+            let cmd = sub.count >= 3 ? sanitizeLabel(String(sub[2]), maxLen: 28) : "SSH CMD"
+            let now = ProcessInfo.processInfo.systemUptime
+            if (now - lastTriggerTime) < 0.4 { return }
+            lastTriggerTime = now
+            let cb = onCommandDone
+            DispatchQueue.main.async {
+                cb?(ok, cmd, dur)
+            }
+            return
+        }
+
+        let agent = sanitizeAgentLabel(rawPayload)
 
         // Coalesce duplicate triggers (e.g. Claude firing Stop + Notification together)
         let now = ProcessInfo.processInfo.systemUptime
@@ -260,18 +278,23 @@ final class RemoteAlertSocketServer {
     }
 
     private func sanitizeAgentLabel(_ raw: String) -> String {
+        let s = sanitizeLabel(raw, maxLen: 16)
+        return s.isEmpty ? "SSH" : s
+    }
+
+    private func sanitizeLabel(_ raw: String, maxLen: Int) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var out = String()
-        out.reserveCapacity(16)
+        out.reserveCapacity(min(maxLen, trimmed.count))
         for scalar in trimmed.unicodeScalars {
             let v = scalar.value
             let isAsciiAlnum = (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
-            let isAllowedPunct = (v == 45 || v == 46 || v == 64 || v == 95 || v == 0x00B7) // - . @ _ ·
+            let isAllowedPunct = (v == 32 || v == 45 || v == 46 || v == 47 || v == 64 || v == 95 || v == 0x00B7)
             if isAsciiAlnum || isAllowedPunct {
                 out.unicodeScalars.append(scalar)
-                if out.unicodeScalars.count >= 16 { break }
+                if out.unicodeScalars.count >= maxLen { break }
             }
         }
-        return out.isEmpty ? "SSH" : out
+        return out.trimmingCharacters(in: .whitespaces)
     }
 }

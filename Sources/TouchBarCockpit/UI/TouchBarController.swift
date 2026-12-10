@@ -53,8 +53,12 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         cockpitView.setMascotAnimationAllowed(allowed)
     }
 
-    func triggerAgentFlash(agent: String) {
-        cockpitView.triggerAgentFlash(agent: agent)
+    func triggerAgentFlash(agent: String, persistBanner: Bool = true) {
+        cockpitView.triggerAgentFlash(agent: agent, persistBanner: persistBanner)
+    }
+
+    func triggerCommandFlash(ok: Bool, command: String, duration: String) {
+        cockpitView.triggerCommandFlash(ok: ok, command: command, duration: duration)
     }
 
     func clearWaitingAgent() {
