@@ -182,8 +182,7 @@ enum AgentMascotRenderer {
 
     private static func drawClawd(ctx: CGContext, rect: CGRect, state: AgentActivityState, t: CFAbsoluteTime) {
         let floorY = rect.minY + 4.5
-        let minX = rect.minX + 14.0
-        let maxX = rect.maxX - 14.0
+        let travel = max(3.5, (rect.width - 24.0) * 0.42)
         let midX = rect.midX
 
         // Cycle through 6 fun choreographed acts every 3.8s (or energetic waiting bounce!)
@@ -210,7 +209,7 @@ enum AgentMascotRenderer {
         case 99:
             // WAITING: Excited pogo jumps + glowing amber "!" / sparkle
             let hop = abs(sin(t * 7.5))
-            cx = midX + CGFloat(sin(t * 2.5)) * 10.0
+            cx = midX + CGFloat(sin(t * 2.5)) * min(7.0, travel)
             cy = floorY + 7.5 + CGFloat(hop) * 7.5
             let sq = hop < 0.14 ? 0.16 : 0.0
             scaleX = 1.0 + CGFloat(sq)
@@ -224,7 +223,7 @@ enum AgentMascotRenderer {
             // ACT 0: Cheerful Scuttle Patrol left <-> right with little hop turns
             let sweep = sin(p * .pi * 2.0 - .pi / 2.0) // -1 -> +1 -> -1
             let dir: CGFloat = cos(p * .pi * 2.0 - .pi / 2.0) >= 0 ? 1.0 : -1.0
-            cx = midX + sweep * ((maxX - minX) * 0.44)
+            cx = midX + sweep * travel
             let stepBounce = abs(sin(p * .pi * 10.0))
             cy = floorY + 7.5 + stepBounce * 2.2
             legPhase = p * .pi * 16.0
@@ -234,7 +233,7 @@ enum AgentMascotRenderer {
 
         case 1:
             // ACT 1: Joyful Double Jump + Terracotta/Gold Starbursts!
-            cx = midX + CGFloat(sin(t * 1.4)) * 8.0
+            cx = midX + CGFloat(sin(t * 1.4)) * min(6.0, travel)
             let jumpCycle = (p * 2.0).truncatingRemainder(dividingBy: 1.0)
             if jumpCycle < 0.16 {
                 // Anticipation squash
@@ -288,7 +287,8 @@ enum AgentMascotRenderer {
         case 3:
             // ACT 3: Mid-air 360 Backflip Trick across the stage!
             let u = p
-            cx = minX + 6 + u * (maxX - minX - 12)
+            let span = max(4.0, travel * 1.5)
+            cx = (midX - span * 0.5) + u * span
             if u < 0.25 {
                 legPhase = u * 30
                 cy = floorY + 7.5 + abs(sin(u * 24)) * 1.8
@@ -461,27 +461,15 @@ enum AgentMascotRenderer {
     }
 
     // =========================================================================
-    // MARK: - 2. AGY (Google Antigravity): Exact Official Unaltered Logo
+    // MARK: - 2. AGY (Google Antigravity): Exact Official Unaltered Logo (Icon Only)
     // =========================================================================
     private static func drawAgyStaticLogo(ctx: CGContext, rect: CGRect) {
-        if let cached = cachedStaticBadge(key: "agy", size: rect.size, render: { offCtx, localRect in
-            let label = "AGY" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: Self.badgeLabelFont,
-                .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1.0)
-            ]
-            let textSz = label.size(withAttributes: attrs)
-            let iconSize: CGFloat = 19.5
-            let gap: CGFloat = 5.5
-            let totalW = iconSize + gap + textSz.width
-            let startX = localRect.midX - totalW / 2.0
-
+        if let cached = cachedStaticBadge(key: "agy-icon", size: rect.size, render: { offCtx, localRect in
+            let iconSize: CGFloat = 20.5
             offCtx.saveGState()
-            offCtx.translateBy(x: startX + iconSize / 2.0, y: localRect.midY)
+            offCtx.translateBy(x: localRect.midX, y: localRect.midY)
             drawOfficialAgyLogo(ctx: offCtx, size: iconSize)
             offCtx.restoreGState()
-
-            label.draw(at: NSPoint(x: startX + iconSize + gap, y: localRect.midY - textSz.height / 2.0), withAttributes: attrs)
         }) {
             ctx.draw(cached, in: rect)
         }
@@ -508,27 +496,15 @@ enum AgentMascotRenderer {
     }
 
     // =========================================================================
-    // MARK: - 3. CODEX (OpenAI Codex): Exact Official Unaltered Blossom `>_` Logo
+    // MARK: - 3. CODEX (OpenAI Codex): Exact Official Unaltered Blossom `>_` Logo (Icon Only)
     // =========================================================================
     private static func drawCodexStaticLogo(ctx: CGContext, rect: CGRect) {
-        if let cached = cachedStaticBadge(key: "codex", size: rect.size, render: { offCtx, localRect in
-            let label = "CODEX" as NSString
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: Self.codexLabelFont,
-                .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1.0)
-            ]
-            let textSz = label.size(withAttributes: attrs)
-            let iconSize: CGFloat = 19.0
-            let gap: CGFloat = 5.5
-            let totalW = iconSize + gap + textSz.width
-            let startX = localRect.midX - totalW / 2.0
-
+        if let cached = cachedStaticBadge(key: "codex-icon", size: rect.size, render: { offCtx, localRect in
+            let iconSize: CGFloat = 20.5
             offCtx.saveGState()
-            offCtx.translateBy(x: startX + iconSize / 2.0, y: localRect.midY)
+            offCtx.translateBy(x: localRect.midX, y: localRect.midY)
             drawOfficialCodexMark(ctx: offCtx, size: iconSize)
             offCtx.restoreGState()
-
-            label.draw(at: NSPoint(x: startX + iconSize + gap, y: localRect.midY - textSz.height / 2.0), withAttributes: attrs)
         }) {
             ctx.draw(cached, in: rect)
         }

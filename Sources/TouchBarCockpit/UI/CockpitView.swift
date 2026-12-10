@@ -13,6 +13,7 @@ final class CockpitView: NSView {
         case power
         case network
         case agent
+        case airpods
     }
 
     private enum ActiveHUD {
@@ -21,7 +22,7 @@ final class CockpitView: NSView {
         case brightness(value: Float)
         case keyboardBrightness(value: Float)
         case infoToast(title: String, detail: String, accent: NSColor)
-        case airpodsToast(name: String, battery: BluetoothBatteryInfo?, startTime: CFAbsoluteTime)
+        case airpodsToast(name: String, battery: BluetoothBatteryInfo?, startTime: CFAbsoluteTime, duration: TimeInterval)
         case inspector(InspectorKind)
         case media
         case agentFlash(agent: String, startTime: CFAbsoluteTime)
@@ -124,12 +125,19 @@ final class CockpitView: NSView {
     private var isNudgingLyricsSync: Bool = false
     private var lyricsSwipeHint: Int = 0 // -1 = prev line, +1 = next line
 
-    // Connected AirPods Battery State (splits Network panel 70/30 ONLY while AirPods are connected)
+    // Connected AirPods Battery & Control State (splits Network panel 70/30 ONLY while AirPods are connected)
     private var connectedAirPodsName: String? = nil
     private var connectedAirPodsBattery: BluetoothBatteryInfo? = nil
+    private var airpodsControlSnapshot: AirPodsControlSnapshot? = nil
+    private var airpodsInspectorStartTime: CFAbsoluteTime = 0
+    private var airpodsPressedMode: AirPodsListeningMode? = nil
+    private var airpodsClosePressed: Bool = false
 
     // 60 FPS Rotating AirPods Pro 2 Toast Sprite Sheet (loaded lazily ONLY during toast, released on dismiss = 0 idle RAM)
     private var airpodsSpriteSheet: CGImage? = nil
+    private var airpodsToastBackdrop: CGImage? = nil
+    private var airpodsToastRestoreMedia: Bool = false
+    private var airpodsToastRestoreInspector: InspectorKind? = nil
     private var airpodsAnimTimer: Timer? = nil
     private static let airpodsSheetCols = 18
     private static let airpodsSheetRows = 20
@@ -160,6 +168,8 @@ final class CockpitView: NSView {
         case pendingTap(startPoint: NSPoint, startTime: TimeInterval)
         case longPressConsumed
         case mediaButtonTap(button: MediaButton)
+        case airpodsModeTap(mode: AirPodsListeningMode)
+        case airpodsCloseTap
         case mediaScrubbing
         case mediaJogScrubbing(startX: CGFloat, lastStep: Int)
         case mediaMetaSwipe(startX: CGFloat, currentDX: CGFloat)
@@ -389,6 +399,10 @@ final class CockpitView: NSView {
         if !allowed {
             stopNumericRollBurst()
             cancelHUDTransition()
+            airpodsAnimTimer?.invalidate()
+            airpodsAnimTimer = nil
+        } else if case .inspector(.airpods) = activeHUD, airpodsAnimTimer == nil {
+            startAirPodsInspectorAnimTimer()
         }
         configureMascotTimer()
     }
@@ -459,8 +473,14 @@ final class CockpitView: NSView {
         )
     }
 
+    private func thermalSplitX(in thermalRect: NSRect) -> CGFloat {
+        // Pure icon-only harness logo needs only ~46pt, leaving extra room for Thermal & Network+AirPods!
+        let logoW: CGFloat = min(50.0, floor(thermalRect.width * 0.32))
+        return floor(thermalRect.maxX - logoW)
+    }
+
     private func mascotSlotRect(in thermalRect: NSRect) -> NSRect {
-        let splitX = floor(thermalRect.minX + thermalRect.width * 0.50)
+        let splitX = thermalSplitX(in: thermalRect)
         return NSRect(x: splitX + 1, y: thermalRect.minY, width: max(20, thermalRect.maxX - splitX - 1), height: thermalRect.height)
     }
 
@@ -507,8 +527,17 @@ final class CockpitView: NSView {
     func updateConnectedAirPods(name: String?, battery: BluetoothBatteryInfo?) {
         connectedAirPodsName = name
         connectedAirPodsBattery = battery
-        if case .none = activeHUD {
+        switch activeHUD {
+        case .none:
             setNeedsDisplay(panelRects(for: bounds).network)
+        case .inspector(.airpods):
+            if name == nil {
+                dismissActiveHUD(animated: true)
+            } else {
+                needsDisplay = true
+            }
+        default:
+            break
         }
     }
 
@@ -528,6 +557,13 @@ final class CockpitView: NSView {
             return nil
         }()
 
+        // Capture a single 2x backdrop snapshot before switching so the AirPods Dynamic Island card
+        // eases smoothly in over the current screen and dissolves smoothly right back into it!
+        let prevHUD = activeHUD
+        let backdropSnap: CGImage? = (isMascotAnimationAllowed && previewTimeOverride == nil)
+            ? captureViewSnapshot(for: prevHUD)
+            : nil
+
         hudDismissTimer?.invalidate()
         cancelHUDTransition()
         mediaTickTimer?.invalidate()
@@ -543,22 +579,29 @@ final class CockpitView: NSView {
         if airpodsSpriteSheet == nil {
             airpodsSpriteSheet = Self.loadAirPodsSpriteSheet()
         }
+        airpodsToastBackdrop = backdropSnap
+        airpodsToastRestoreMedia = wasMediaPinned
+        airpodsToastRestoreInspector = previousInspector
 
         let start = CFAbsoluteTimeGetCurrent()
-        activeHUD = .airpodsToast(name: deviceName, battery: battery, startTime: start)
+        activeHUD = .airpodsToast(name: deviceName, battery: battery, startTime: start, duration: duration)
         configureMascotTimer()
         needsDisplay = true
 
-        // 60 FPS partial-rect animation timer (only dirties the 56x28pt rotating AirPods slot!)
+        // 60 FPS animation timer: full-bar during 0.36s entrance & 0.38s exit ease, partial-rect during steady middle!
         let animTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-            guard let self = self, case .airpodsToast(let n, let b, let t0) = self.activeHUD else {
+            guard let self = self, case .airpodsToast(let n, let b, let t0, let dur) = self.activeHUD else {
                 t.invalidate()
                 self?.airpodsAnimTimer = nil
                 return
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - t0
-            if elapsed < 0.25 || elapsed > (duration - 0.35) {
-                // Full card during entrance/exit fade
+            if elapsed >= dur {
+                t.invalidate()
+                self.finishAirPodsBatteryToast()
+                return
+            }
+            if elapsed <= 0.38 || elapsed >= (dur - 0.40) {
                 self.needsDisplay = true
             } else {
                 // Fast-path: dirty ONLY the rotating AirPods slot inside the centered card!
@@ -570,25 +613,39 @@ final class CockpitView: NSView {
         animTimer.tolerance = 0.002
         RunLoop.main.add(animTimer, forMode: .common)
         airpodsAnimTimer = animTimer
+    }
 
-        let dismissTimer = Timer(timeInterval: duration, repeats: false) { [weak self] _ in
-            guard let self = self else { return }
-            self.airpodsAnimTimer?.invalidate()
-            self.airpodsAnimTimer = nil
-            self.airpodsSpriteSheet = nil
-            if wasMediaPinned {
-                self.activeHUD = .media
-                self.isMediaOverlayPinned = true
-                self.configureMediaTickTimer(force: true)
-                self.needsDisplay = true
-            } else if let kind = previousInspector {
-                self.openInspector(kind, animated: false)
-            } else {
-                self.dismissActiveHUD()
-            }
+    private func finishAirPodsBatteryToast() {
+        airpodsAnimTimer?.invalidate()
+        airpodsAnimTimer = nil
+        airpodsSpriteSheet = nil
+        airpodsToastBackdrop = nil
+        let restoreMedia = airpodsToastRestoreMedia
+        let restoreInsp = airpodsToastRestoreInspector
+        airpodsToastRestoreMedia = false
+        airpodsToastRestoreInspector = nil
+        if restoreMedia {
+            activeHUD = .media
+            isMediaOverlayPinned = true
+            configureMediaTickTimer(force: true)
+            needsDisplay = true
+        } else if let kind = restoreInsp {
+            openInspector(kind, animated: false)
+        } else {
+            dismissActiveHUD()
         }
-        RunLoop.main.add(dismissTimer, forMode: .common)
-        hudDismissTimer = dismissTimer
+    }
+
+    private func beginEarlyAirPodsToastExit() {
+        guard case .airpodsToast(let name, let bat, let t0, let dur) = activeHUD else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let exitWindow: TimeInterval = 0.34
+        let elapsed = now - t0
+        if elapsed < (dur - exitWindow) {
+            // Fast-forward cleanly to the smooth exit leg so even tap-to-dismiss glides out at 60 FPS!
+            activeHUD = .airpodsToast(name: name, battery: bat, startTime: now - (dur - exitWindow), duration: dur)
+            needsDisplay = true
+        }
     }
 
     private static func loadAirPodsSpriteSheet() -> CGImage? {
@@ -667,15 +724,19 @@ final class CockpitView: NSView {
     /// Volume / Display Brightness / Keyboard Backlight slider, preserving it across slider switches.
     private func captureSliderReturnTargetIfNeeded() {
         switch activeHUD {
-        case .media:
-            sliderReturnTarget = .media(pinned: isMediaOverlayPinned)
-        case .inspector(let kind):
-            sliderReturnTarget = .inspector(kind)
         case .none:
             sliderReturnTarget = .home
+            numericRoller.resetPrefix("slider.")
+        case .media:
+            sliderReturnTarget = .media(pinned: isMediaOverlayPinned)
+            numericRoller.resetPrefix("slider.")
+        case .inspector(let kind):
+            sliderReturnTarget = .inspector(kind)
+            numericRoller.resetPrefix("slider.")
         case .volume, .brightness, .keyboardBrightness:
             break
         default:
+            numericRoller.resetPrefix("slider.")
             break
         }
     }
@@ -694,6 +755,7 @@ final class CockpitView: NSView {
         let target = sliderReturnTarget
         sliderReturnTarget = .home
         cancelSliderSyncAndEase()
+        numericRoller.resetPrefix("slider.")
         hudDismissTimer?.invalidate()
         hudDismissTimer = nil
         switch target {
@@ -815,8 +877,8 @@ final class CockpitView: NSView {
             return (rects.ram, NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0))
         case .thermal:
             if agentState.activeHarness != nil {
-                let halfW = floor(rects.thermal.width * 0.50)
-                return (NSRect(x: rects.thermal.minX, y: 0, width: halfW, height: bounds.height), NSColor(calibratedRed: 0.99, green: 0.65, blue: 0.22, alpha: 1.0))
+                let splitX = thermalSplitX(in: rects.thermal)
+                return (NSRect(x: rects.thermal.minX, y: 0, width: splitX - rects.thermal.minX, height: bounds.height), NSColor(calibratedRed: 0.99, green: 0.65, blue: 0.22, alpha: 1.0))
             }
             return (rects.thermal, NSColor(calibratedRed: 0.99, green: 0.65, blue: 0.22, alpha: 1.0))
         case .agent:
@@ -830,6 +892,10 @@ final class CockpitView: NSView {
                 return (NSRect(x: rects.network.minX, y: 0, width: w, height: bounds.height), NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0))
             }
             return (rects.network, NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0))
+        case .airpods:
+            let splitX = floor(rects.network.minX + rects.network.width * 0.70)
+            let apRect = NSRect(x: splitX + 1, y: 0, width: max(20, rects.network.maxX - splitX - 1), height: bounds.height)
+            return (apRect, NSColor(calibratedRed: 0.30, green: 0.84, blue: 0.99, alpha: 1.0))
         }
     }
 
@@ -866,12 +932,20 @@ final class CockpitView: NSView {
         airpodsAnimTimer?.invalidate()
         airpodsAnimTimer = nil
         airpodsSpriteSheet = nil
+        airpodsToastBackdrop = nil
+        airpodsToastRestoreMedia = false
+        airpodsToastRestoreInspector = nil
+        airpodsPressedMode = nil
+        airpodsClosePressed = false
+        AudioController.shared.stopObservingAirPodsControl()
         mediaAccentTimer?.invalidate()
         mediaAccentTimer = nil
         lyricNudgeHoldWorkItem?.cancel()
         lyricNudgeHoldWorkItem = nil
         cancelSliderSyncAndEase()
         mediaPressedButton = nil
+        airpodsPressedMode = nil
+        airpodsClosePressed = false
         isScrubbingMedia = false
         metaSwipeOffsetX = 0
         metaSwipeArmedDir = 0
@@ -882,6 +956,7 @@ final class CockpitView: NSView {
         activeHUD = .none
         stopNumericRollBurst()
         numericRoller.resetPrefix("home.")
+        numericRoller.resetPrefix("slider.")
         configureMascotTimer()
 
         if let expSnap = expandedSnap, let homeSnap = captureViewSnapshot(for: .none) {
@@ -1510,6 +1585,8 @@ final class CockpitView: NSView {
         configureMascotTimer()
         isMediaOverlayPinned = pinned
         mediaPressedButton = nil
+        airpodsPressedMode = nil
+        airpodsClosePressed = false
         isScrubbingMedia = false
         metaSwipeOffsetX = 0
         metaSwipeArmedDir = 0
@@ -1741,6 +1818,23 @@ final class CockpitView: NSView {
                     gestureMode = .keyboardBrightnessSlide(makeSliderState(touches: active, initialValue: startKB, now: now))
                 }
                 return
+            }
+
+            // If AirPods Control Inspector is open, route 1-finger touches directly to Listening Mode pills & Close
+            if case .inspector(.airpods) = activeHUD {
+                let layout = airPodsInspectorLayout(for: bounds)
+                if layout.closeRect.contains(pt) {
+                    airpodsClosePressed = true
+                    gestureMode = .airpodsCloseTap
+                    setNeedsDisplay(layout.closeRect)
+                    return
+                }
+                if let hit = layout.modeButtons.first(where: { $0.rect.contains(pt) }) {
+                    airpodsPressedMode = hit.mode
+                    gestureMode = .airpodsModeTap(mode: hit.mode)
+                    setNeedsDisplay(hit.rect)
+                    return
+                }
             }
 
             // If Media Overlay is currently open, route 1-finger touches directly to Media controls / swipes / scrubber
@@ -2032,6 +2126,22 @@ final class CockpitView: NSView {
                 gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
             }
 
+        case .airpodsModeTap, .airpodsCloseTap:
+            if count >= 4 {
+                airpodsPressedMode = nil
+                airpodsClosePressed = false
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                airpodsPressedMode = nil
+                airpodsClosePressed = false
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
+                airpodsPressedMode = nil
+                airpodsClosePressed = false
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            }
+
         case .longPressConsumed:
             break
 
@@ -2190,6 +2300,32 @@ final class CockpitView: NSView {
             handleMediaButton(button)
             needsDisplay = true
 
+        case .airpodsCloseTap:
+            airpodsClosePressed = false
+            dismissActiveHUD(animated: true)
+
+        case .airpodsModeTap(let mode):
+            airpodsPressedMode = nil
+            if let cur = airpodsControlSnapshot {
+                // Optimistic instant highlight so Touch Bar feedback feels 0ms snappy
+                airpodsControlSnapshot = AirPodsControlSnapshot(
+                    deviceID: cur.deviceID,
+                    currentMode: mode,
+                    supportedModes: cur.supportedModes,
+                    canSetMode: cur.canSetMode,
+                    leftPlacement: cur.leftPlacement,
+                    rightPlacement: cur.rightPlacement
+                )
+            }
+            needsDisplay = true
+            AudioController.shared.setAirPodsListeningMode(mode) { [weak self] confirmed in
+                guard let self = self, case .inspector(.airpods) = self.activeHUD else { return }
+                if let snap = confirmed {
+                    self.airpodsControlSnapshot = snap
+                    self.needsDisplay = true
+                }
+            }
+
         case .mediaMetaSwipe(_, let currentDX):
             metaSwipeOffsetX = 0
             metaSwipeArmedDir = 0
@@ -2294,6 +2430,8 @@ final class CockpitView: NSView {
         lyricNudgeHoldWorkItem?.cancel()
         lyricNudgeHoldWorkItem = nil
         mediaPressedButton = nil
+        airpodsPressedMode = nil
+        airpodsClosePressed = false
         isScrubbingMedia = false
         metaSwipeOffsetX = 0
         metaSwipeArmedDir = 0
@@ -2689,10 +2827,36 @@ final class CockpitView: NSView {
         lyricTransitionStart = 0
         flashAnimTimer?.invalidate()
         flashAnimTimer = nil
+        airpodsAnimTimer?.invalidate()
+        airpodsAnimTimer = nil
+        AudioController.shared.stopObservingAirPodsControl()
+        if kind != .airpods {
+            airpodsSpriteSheet = nil
+        }
         cancelSliderSyncAndEase()
         inspectorTickCount = 0
         stopNumericRollBurst()
         numericRoller.resetPrefix("inspector.")
+
+        if kind == .airpods {
+            if airpodsSpriteSheet == nil {
+                airpodsSpriteSheet = Self.loadAirPodsSpriteSheet()
+            }
+            airpodsInspectorStartTime = CFAbsoluteTimeGetCurrent()
+            airpodsPressedMode = nil
+            airpodsClosePressed = false
+            airpodsControlSnapshot = AudioController.shared.readAirPodsControlSnapshot()
+            AudioController.shared.refreshConnectedAirPodsBatteryNow()
+            AudioController.shared.startObservingAirPodsControl { [weak self] snap in
+                guard let self = self, case .inspector(.airpods) = self.activeHUD else { return }
+                if let snap = snap {
+                    self.airpodsControlSnapshot = snap
+                    self.needsDisplay = true
+                }
+            }
+            startAirPodsInspectorAnimTimer()
+        }
+
         activeHUD = .inspector(kind)
         configureMascotTimer()
 
@@ -2763,13 +2927,20 @@ final class CockpitView: NSView {
             return
         }
         if case .airpodsToast = activeHUD {
-            dismissActiveHUD()
+            beginEarlyAirPodsToastExit()
             return
         }
         if case .inspector(let kind) = activeHUD {
             // In Agent Inspector with 2+ running harnesses, tapping the left harness pill cycles harnesses!
             if kind == .agent, agentState.runningHarnesses.count > 1, point.x <= 92 {
                 onCycleAgentHarness?()
+                return
+            }
+            // In AirPods Inspector, tapping the left info/battery zone closes; avoid accidental closes on tiny gaps between mode pills
+            if kind == .airpods {
+                if point.x < 436 {
+                    dismissActiveHUD(animated: true)
+                }
                 return
             }
             dismissActiveHUD(animated: true)
@@ -2796,7 +2967,7 @@ final class CockpitView: NSView {
                 return
             }
             if agentState.activeHarness != nil {
-                let splitX = floor(rects.thermal.minX + rects.thermal.width * 0.50)
+                let splitX = thermalSplitX(in: rects.thermal)
                 if point.x >= splitX {
                     openInspector(.agent)
                     return
@@ -2806,10 +2977,10 @@ final class CockpitView: NSView {
         } else if rects.power.contains(point) {
             openInspector(.power)
         } else if rects.network.contains(point) {
-            if let apName = connectedAirPodsName {
+            if connectedAirPodsName != nil {
                 let splitX = floor(rects.network.minX + rects.network.width * 0.70)
                 if point.x >= splitX {
-                    showAirPodsBatteryToast(deviceName: apName, battery: connectedAirPodsBattery, duration: 5.2)
+                    openInspector(.airpods)
                     return
                 }
             }
@@ -2832,7 +3003,8 @@ final class CockpitView: NSView {
     private func panelRects(for rect: NSRect) -> PanelRects {
         let w = rect.width
         let h = rect.height
-        let weights: [CGFloat] = [0.225, 0.16, 0.19, 0.165, 0.175, 0.085]
+        // Rebalanced weights: textless harness logo reclaims space from Thermal and gives it to Network + real AirPods icons!
+        let weights: [CGFloat] = [0.222, 0.158, 0.165, 0.162, 0.208, 0.085]
         var x: CGFloat = 0
         var frames: [NSRect] = []
         for (i, weight) in weights.enumerated() {
@@ -2870,9 +3042,12 @@ final class CockpitView: NSView {
             drawSliderHUD(
                 ctx: ctx,
                 iconName: muted || value <= 0.005 ? "speaker.slash.fill" : (value < 0.5 ? "speaker.wave.1.fill" : "speaker.wave.3.fill"),
-                label: muted ? "MUTED" : String(format: "%3d%%", Int(round(value * 100))),
+                label: muted ? "MUTED" : "\(Int(round(value * 100)))%",
+                rollerKey: "slider.volume",
+                animateLabel: !muted,
                 fraction: muted ? 0 : CGFloat(value),
-                accent: muted ? NSColor.systemRed : NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 1.0)
+                accent: muted ? NSColor.systemRed : NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 1.0),
+                dirtyRect: dirtyRect
             )
             return
 
@@ -2880,9 +3055,12 @@ final class CockpitView: NSView {
             drawSliderHUD(
                 ctx: ctx,
                 iconName: value < 0.4 ? "sun.min.fill" : "sun.max.fill",
-                label: String(format: "%3d%%", Int(round(value * 100))),
+                label: "\(Int(round(value * 100)))%",
+                rollerKey: "slider.brightness",
+                animateLabel: true,
                 fraction: CGFloat(value),
-                accent: NSColor(calibratedRed: 0.99, green: 0.80, blue: 0.26, alpha: 1.0)
+                accent: NSColor(calibratedRed: 0.99, green: 0.80, blue: 0.26, alpha: 1.0),
+                dirtyRect: dirtyRect
             )
             return
 
@@ -2890,9 +3068,12 @@ final class CockpitView: NSView {
             drawSliderHUD(
                 ctx: ctx,
                 iconName: value < 0.4 ? "light.min" : "light.max",
-                label: String(format: "%3d%%", Int(round(value * 100))),
+                label: "\(Int(round(value * 100)))%",
+                rollerKey: "slider.keyboard",
+                animateLabel: true,
                 fraction: CGFloat(value),
-                accent: NSColor(calibratedRed: 0.82, green: 0.76, blue: 1.0, alpha: 1.0)
+                accent: NSColor(calibratedRed: 0.82, green: 0.76, blue: 1.0, alpha: 1.0),
+                dirtyRect: dirtyRect
             )
             return
 
@@ -2900,9 +3081,9 @@ final class CockpitView: NSView {
             drawToastHUD(ctx: ctx, title: title, detail: detail, accent: accent)
             return
 
-        case .airpodsToast(let name, let battery, let startTime):
+        case .airpodsToast(let name, let battery, let startTime, let duration):
             let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
-            drawAirPodsBatteryToast(ctx: ctx, name: name, battery: battery, elapsed: now - startTime)
+            drawAirPodsBatteryToast(ctx: ctx, name: name, battery: battery, elapsed: now - startTime, duration: duration)
             return
 
         case .inspector(let kind):
@@ -3218,9 +3399,9 @@ final class CockpitView: NSView {
             fanColor = NSColor(calibratedWhite: 0.80, alpha: 1.0)
         }
 
-        // Split 50/50 ONLY when an interactive agentic CLI harness (agy, claude, codex) is active!
+        // Split with compact icon-only logo slot ONLY when an interactive agentic CLI harness (agy, claude, codex) is active!
         if let harness = agentState.activeHarness {
-            let splitX = floor(rect.minX + rect.width * 0.50)
+            let splitX = thermalSplitX(in: rect)
             let leftRect = NSRect(x: rect.minX, y: rect.minY, width: splitX - rect.minX, height: rect.height)
             let mascotRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
 
@@ -3356,13 +3537,13 @@ final class CockpitView: NSView {
         let downStr = "↓" + formatSpeedCompact(metrics.netDownBps)
         let upStr = "↑" + formatSpeedCompact(metrics.netUpBps)
 
-        let speedFontSize: CGFloat = isSplitForAirPods ? 8.3 : 9.0
+        let speedFontSize: CGFloat = isSplitForAirPods ? 8.6 : 9.0
         drawText(downStr, at: NSPoint(x: netRect.minX + padX, y: 16.5), size: speedFontSize, weight: .semibold, color: downColor, mono: true)
-        drawText(upStr, at: NSPoint(x: netRect.minX + padX + (isSplitForAirPods ? 45.0 : 57.0), y: 16.5), size: speedFontSize, weight: .semibold, color: upColor, mono: true)
+        drawText(upStr, at: NSPoint(x: netRect.minX + padX + (isSplitForAirPods ? 50.0 : 57.0), y: 16.5), size: speedFontSize, weight: .semibold, color: upColor, mono: true)
 
         // Status indicator dots on top-right (only bright when active)
         var dotX = netRect.maxX - padX
-        let minPillX = netRect.minX + padX + (isSplitForAirPods ? 86.0 : 108.0)
+        let minPillX = netRect.minX + padX + (isSplitForAirPods ? 94.0 : 108.0)
         let indicators: [(Bool, String, NSColor)] = [
             (metrics.proxyActive, "P", NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.20, alpha: 1.0)),
             (metrics.vpnActive, "V", NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.54, alpha: 1.0)),
@@ -3404,8 +3585,71 @@ final class CockpitView: NSView {
         }
     }
 
+    // Tiny (~2 KB each) photorealistic AirPods Pro 2 buds & MagSafe Case crops extracted once from Frame 0
+    private static var cachedAirPodsHomeIcons: (buds: CGImage?, caseImg: CGImage?)? = nil
+
+    private static func airPodsHomeIcons() -> (buds: CGImage?, caseImg: CGImage?) {
+        if let hit = cachedAirPodsHomeIcons { return hit }
+        guard let sheet = loadAirPodsSpriteSheet(),
+              let frame0 = sheet.cropping(to: CGRect(x: 0, y: 0, width: airpodsFrameW, height: airpodsFrameH)) else {
+            cachedAirPodsHomeIcons = (nil, nil)
+            return (nil, nil)
+        }
+        // Frame 0 (112x56) has L+R AirPods Pro 2 buds in left half (x: 0..48) and MagSafe Case in right half (x: 52..112)
+        let buds = extractTrimmedMiniIcon(from: frame0, region: CGRect(x: 0, y: 0, width: 48, height: 56))
+        let caseImg = extractTrimmedMiniIcon(from: frame0, region: CGRect(x: 52, y: 0, width: 60, height: 56))
+        cachedAirPodsHomeIcons = (buds, caseImg)
+        return (buds, caseImg)
+    }
+
+    private static func extractTrimmedMiniIcon(from image: CGImage, region: CGRect) -> CGImage? {
+        guard let sub = image.cropping(to: region) else { return nil }
+        let w = sub.width
+        let h = sub.height
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: rgbColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.draw(sub, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        var minX = w, maxX = 0, minY = h, maxY = 0
+        for y in 0..<h {
+            for x in 0..<w {
+                if pixels[(y * w + x) * 4 + 3] > 20 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let trimW = maxX - minX + 1
+        let trimH = maxY - minY + 1
+        // Copy cropped region into a tiny standalone CGImage so the big sprite sheet can be freed immediately!
+        guard let outCtx = CGContext(
+            data: nil,
+            width: trimW,
+            height: trimH,
+            bitsPerComponent: 8,
+            bytesPerRow: trimW * 4,
+            space: rgbColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let cropped = sub.cropping(to: CGRect(x: minX, y: minY, width: trimW, height: trimH)) else {
+            return nil
+        }
+        outCtx.draw(cropped, in: CGRect(x: 0, y: 0, width: trimW, height: trimH))
+        return outCtx.makeImage()
+    }
+
     private func drawCompactAirPodsSlot(ctx: CGContext, rect: NSRect) {
-        let padX: CGFloat = 4.5
+        let padX: CGFloat = 5.0
         let bat = connectedAirPodsBattery
         let leftPct = bat?.left.map { parsePercentInt($0) }
         let rightPct = bat?.right.map { parsePercentInt($0) }
@@ -3429,22 +3673,48 @@ final class CockpitView: NSView {
 
         let budsColor = batteryTint(budsPct)
         let budsText = budsPct.map { "\($0)%" } ?? "--"
+        let icons = Self.airPodsHomeIcons()
+        let iconColW: CGFloat = 17.0
 
-        // Row 1: AirPods Pro icon + Buds %
-        if let icon = cachedTintedSymbol("airpodspro", pointSize: 9.0, color: NSColor(calibratedRed: 0.32, green: 0.84, blue: 0.99, alpha: 1.0)) {
+        // Row 1: Real photorealistic mini AirPods Pro 2 buds image + Buds %
+        if let budsImg = icons.buds {
+            let maxW: CGFloat = 16.5
+            let maxH: CGFloat = 11.5
+            let aspect = CGFloat(budsImg.width) / max(1, CGFloat(budsImg.height))
+            let drawH = min(maxH, maxW / aspect)
+            let drawW = drawH * aspect
+            let ix = rect.minX + padX + (iconColW - drawW) / 2.0
+            let iy = 16.0 + (11.5 - drawH) / 2.0
+            ctx.saveGState()
+            ctx.interpolationQuality = .high
+            ctx.draw(budsImg, in: CGRect(x: ix, y: iy, width: drawW, height: drawH))
+            ctx.restoreGState()
+        } else if let icon = cachedTintedSymbol("airpodspro", pointSize: 9.0, color: NSColor(calibratedRed: 0.32, green: 0.84, blue: 0.99, alpha: 1.0)) {
             let sz = icon.size
             icon.draw(in: NSRect(x: rect.minX + padX, y: 16.5 + (10.0 - sz.height) / 2.0, width: sz.width, height: sz.height))
         }
         drawTextRight(budsText, rightX: rect.maxX - padX, y: 16.2, size: 9.2, weight: .bold, color: budsColor, mono: true)
 
-        // Row 2: Case icon + Case % (when case reports), otherwise sleek buds battery bar
+        // Row 2: Real photorealistic mini MagSafe Case image + Case % (when case reports), otherwise sleek buds bar
         if let cPct = casePct {
             let cColor = batteryTint(cPct)
-            if let cIcon = cachedTintedSymbol("airpodspro.chargingcase.wireless.fill", pointSize: 8.2, color: NSColor(calibratedWhite: 0.62, alpha: 1.0)) {
+            if let caseImg = icons.caseImg {
+                let maxW: CGFloat = 14.5
+                let maxH: CGFloat = 11.0
+                let aspect = CGFloat(caseImg.width) / max(1, CGFloat(caseImg.height))
+                let drawH = min(maxH, maxW / aspect)
+                let drawW = drawH * aspect
+                let ix = rect.minX + padX + (iconColW - drawW) / 2.0
+                let iy = 2.5 + (11.0 - drawH) / 2.0
+                ctx.saveGState()
+                ctx.interpolationQuality = .high
+                ctx.draw(caseImg, in: CGRect(x: ix, y: iy, width: drawW, height: drawH))
+                ctx.restoreGState()
+            } else if let cIcon = cachedTintedSymbol("airpodspro.chargingcase.wireless.fill", pointSize: 8.2, color: NSColor(calibratedWhite: 0.62, alpha: 1.0)) {
                 let sz = cIcon.size
                 cIcon.draw(in: NSRect(x: rect.minX + padX + 1.0, y: 3.5 + (9.5 - sz.height) / 2.0, width: sz.width, height: sz.height))
             }
-            drawTextRight("\(cPct)%", rightX: rect.maxX - padX, y: 3.5, size: 8.4, weight: .semibold, color: cColor.withAlphaComponent(0.90), mono: true)
+            drawTextRight("\(cPct)%", rightX: rect.maxX - padX, y: 3.5, size: 8.6, weight: .semibold, color: cColor.withAlphaComponent(0.92), mono: true)
         } else {
             let frac = CGFloat(budsPct ?? 0) / 100.0
             let barRect = CGRect(x: rect.minX + padX, y: 5.5, width: max(14, rect.width - padX * 2), height: 4.5)
@@ -3595,34 +3865,61 @@ final class CockpitView: NSView {
         return NSRect(x: rect.width - w, y: 0, width: w, height: rect.height)
     }
 
-    // MARK: - Full-Width OLED Gesture HUD (Volume / Brightness)
-    private func drawSliderHUD(ctx: CGContext, iconName: String, label: String, fraction: CGFloat, accent: NSColor) {
+    // MARK: - Full-Width OLED Gesture HUD (Volume / Display Brightness / Keyboard Backlight)
+    private func drawSliderHUD(
+        ctx: CGContext,
+        iconName: String,
+        label: String,
+        rollerKey: String,
+        animateLabel: Bool,
+        fraction: CGFloat,
+        accent: NSColor,
+        dirtyRect: NSRect
+    ) {
         let padX: CGFloat = 24
         let cy = bounds.midY
 
-        // SF Symbol Icon (cached to avoid per-frame lockFocus bitmap allocation during drags)
-        if let tinted = cachedTintedSymbol(iconName, pointSize: 15, color: accent) {
+        // SF Symbol Icon (skip during 60 FPS right-hand odometer-only bursts!)
+        let iconArea = NSRect(x: padX - 4, y: 0, width: 30, height: bounds.height)
+        if dirtyRect.intersects(iconArea), let tinted = cachedTintedSymbol(iconName, pointSize: 15, color: accent) {
             let sz = tinted.size
             tinted.draw(in: NSRect(x: padX, y: cy - sz.height / 2, width: sz.width, height: sz.height))
         }
 
-        // Right Percentage Label
-        drawTextRight(label, rightX: bounds.width - padX, y: cy - 7, size: 13, weight: .bold, color: accent, mono: true)
+        // Right Percentage Label (60 FPS rolling odometer digits; tap anywhere here to dismiss immediately!)
+        if animateLabel {
+            drawRollingNumeric(
+                ctx: ctx,
+                key: rollerKey,
+                text: label,
+                anchorX: bounds.width - padX,
+                y: cy - 7,
+                alignment: .right,
+                size: 13,
+                weight: .bold,
+                color: accent,
+                animate: true
+            )
+        } else {
+            drawTextRight(label, rightX: bounds.width - padX, y: cy - 7, size: 13, weight: .bold, color: accent, mono: true)
+        }
 
-        // Precision Full-Width Progress Track
+        // Precision Full-Width Progress Track (skip when only right-hand % odometer is rolling)
         let barX = padX + 34
         let barW = bounds.width - barX - (padX + 54)
         let barRect = CGRect(x: barX, y: cy - 4.5, width: max(60, barW), height: 9)
-        drawRoundedBar(ctx: ctx, rect: barRect, fraction: fraction, fillColor: accent)
+        if dirtyRect.intersects(barRect) {
+            drawRoundedBar(ctx: ctx, rect: barRect, fraction: fraction, fillColor: accent)
 
-        // Subtle tick marks every 10%
-        ctx.saveGState()
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.35).cgColor)
-        for i in 1..<10 {
-            let tx = barRect.minX + barRect.width * CGFloat(i) / 10.0
-            ctx.fill(CGRect(x: tx, y: barRect.minY, width: 1, height: barRect.height))
+            // Subtle tick marks every 10%
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.35).cgColor)
+            for i in 1..<10 {
+                let tx = barRect.minX + barRect.width * CGFloat(i) / 10.0
+                ctx.fill(CGRect(x: tx, y: barRect.minY, width: 1, height: barRect.height))
+            }
+            ctx.restoreGState()
         }
-        ctx.restoreGState()
     }
 
     // MARK: - Inline Transient Toast HUD
@@ -3646,6 +3943,10 @@ final class CockpitView: NSView {
 
     // MARK: - Full-Width Expanded Live Telemetry Inspectors (1004x30pt)
     private func drawInspectorHUD(ctx: CGContext, kind: InspectorKind, dirtyRect: NSRect) {
+        if kind == .airpods {
+            drawAirPodsInspector(ctx: ctx, dirtyRect: dirtyRect)
+            return
+        }
         let h = bounds.height
         let isAgent = (kind == .agent)
         let badgeW: CGFloat = isAgent ? 82 : 56
@@ -3680,6 +3981,9 @@ final class CockpitView: NSView {
             let hKind = agentState.activeHarness ?? .agy
             title = hKind.displayName
             accent = hKind.accentColor
+        case .airpods:
+            title = "AIRPODS"
+            accent = NSColor(calibratedRed: 0.30, green: 0.84, blue: 0.99, alpha: 1.0)
         }
 
         // Left Accent Pill Badge (skip during partial dirtyRect bursts elsewhere)
@@ -3730,6 +4034,259 @@ final class CockpitView: NSView {
             drawNetworkInspector(ctx: ctx, rect: contentRect, accent: accent)
         case .agent:
             drawAgentInspector(ctx: ctx, rect: contentRect, accent: accent)
+        case .airpods:
+            break
+        }
+    }
+
+    // MARK: - 7. Interactive AirPods Pro 2 Control Inspector (60 FPS Rotating Model · L/R/Case + Ear Status · Listening Modes)
+    private struct AirPodsInspectorLayout {
+        let spriteRect: CGRect
+        let infoRect: NSRect
+        let divider1X: CGFloat
+        let batteryZone: NSRect
+        let divider2X: CGFloat
+        let modeButtons: [(mode: AirPodsListeningMode, rect: NSRect)]
+        let closeRect: NSRect
+    }
+
+    private func startAirPodsInspectorAnimTimer() {
+        airpodsAnimTimer?.invalidate()
+        guard isMascotAnimationAllowed, previewTimeOverride == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self, case .inspector(.airpods) = self.activeHUD else {
+                t.invalidate()
+                self?.airpodsAnimTimer = nil
+                return
+            }
+            // Only dirty the 60x30pt rotating AirPods slot on the far left (zero redraws for chips/buttons!)
+            if self.hudTransition == nil {
+                self.setNeedsDisplay(NSRect(x: 6, y: 0, width: 60, height: self.bounds.height))
+            }
+        }
+        timer.tolerance = 0.002
+        RunLoop.main.add(timer, forMode: .common)
+        airpodsAnimTimer = timer
+    }
+
+    private func airPodsInspectorLayout(for rect: NSRect) -> AirPodsInspectorLayout {
+        let h = rect.height
+        let spriteR = CGRect(x: 8, y: 1, width: 56, height: h - 2)
+        let infoR = NSRect(x: spriteR.maxX + 6, y: 0, width: 132, height: h)
+        let div1X: CGFloat = infoR.maxX + 4
+        let batZone = NSRect(x: div1X + 7, y: 0, width: 216, height: h)
+        let div2X: CGFloat = batZone.maxX + 7
+
+        let closeW: CGFloat = 36
+        let closeR = NSRect(x: rect.width - 8 - closeW, y: 2, width: closeW, height: h - 4)
+
+        let modes = airpodsControlSnapshot?.supportedModes.isEmpty == false
+            ? airpodsControlSnapshot!.supportedModes
+            : AirPodsListeningMode.displayOrder
+
+        let modesStartX: CGFloat = div2X + 8
+        let modesEndX: CGFloat = closeR.minX - 8
+        let modesAvailW = max(120, modesEndX - modesStartX)
+        let gap: CGFloat = 6
+        let btnW = floor((modesAvailW - gap * CGFloat(max(0, modes.count - 1))) / CGFloat(max(1, modes.count)))
+
+        var buttons: [(mode: AirPodsListeningMode, rect: NSRect)] = []
+        var bx = modesStartX
+        for (i, m) in modes.enumerated() {
+            let w = (i == modes.count - 1) ? max(40, modesEndX - bx) : btnW
+            buttons.append((m, NSRect(x: bx, y: 2, width: w, height: h - 4)))
+            bx += w + gap
+        }
+
+        return AirPodsInspectorLayout(
+            spriteRect: spriteR,
+            infoRect: infoR,
+            divider1X: div1X,
+            batteryZone: batZone,
+            divider2X: div2X,
+            modeButtons: buttons,
+            closeRect: closeR
+        )
+    }
+
+    private func drawAirPodsInspector(ctx: CGContext, dirtyRect: NSRect) {
+        let layout = airPodsInspectorLayout(for: bounds)
+        let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+        let elapsed = max(0, now - airpodsInspectorStartTime)
+
+        // Zone 1a: 60 FPS Realistic Rotating AirPods Pro 2 + MagSafe Case
+        if dirtyRect.intersects(layout.spriteRect) {
+            if let sheet = airpodsSpriteSheet {
+                let frameIdx = Int(elapsed * 60.0) % Self.airpodsTotalFrames
+                let col = frameIdx % Self.airpodsSheetCols
+                let row = frameIdx / Self.airpodsSheetCols
+                let cropRect = CGRect(
+                    x: col * Self.airpodsFrameW,
+                    y: row * Self.airpodsFrameH,
+                    width: Self.airpodsFrameW,
+                    height: Self.airpodsFrameH
+                )
+                if let frameImg = sheet.cropping(to: cropRect) {
+                    ctx.saveGState()
+                    ctx.interpolationQuality = .high
+                    ctx.draw(frameImg, in: layout.spriteRect)
+                    ctx.restoreGState()
+                }
+            } else if let fallback = cachedTintedSymbol("airpodspro", pointSize: 16.0, color: .white) {
+                let sz = fallback.size
+                fallback.draw(in: NSRect(x: layout.spriteRect.midX - sz.width / 2, y: layout.spriteRect.midY - sz.height / 2, width: sz.width, height: sz.height))
+            }
+        }
+
+        // Zone 1b: Device Name + Live In-Ear Detection Status
+        if dirtyRect.intersects(layout.infoRect) {
+            let name = connectedAirPodsName ?? "AirPods Pro"
+            drawText(truncateText(name, maxWidth: layout.infoRect.width - 2, size: 10.2, weight: .bold), at: NSPoint(x: layout.infoRect.minX, y: 15.0), size: 10.2, weight: .bold, color: .white)
+
+            let snap = airpodsControlSnapshot
+            let lIn = (snap?.leftPlacement == .inEar)
+            let rIn = (snap?.rightPlacement == .inEar)
+            let statusText: String
+            let dotColor: NSColor
+            if lIn && rIn {
+                statusText = "BOTH IN EAR"
+                dotColor = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 1.0)
+            } else if lIn {
+                statusText = "LEFT IN EAR"
+                dotColor = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 1.0)
+            } else if rIn {
+                statusText = "RIGHT IN EAR"
+                dotColor = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 1.0)
+            } else {
+                statusText = "CONNECTED"
+                dotColor = NSColor(calibratedRed: 0.30, green: 0.84, blue: 0.99, alpha: 1.0)
+            }
+
+            ctx.saveGState()
+            ctx.setFillColor(dotColor.cgColor)
+            ctx.fillEllipse(in: CGRect(x: layout.infoRect.minX, y: 6.2, width: 4.5, height: 4.5))
+            ctx.restoreGState()
+            drawText(statusText, at: NSPoint(x: layout.infoRect.minX + 7.5, y: 3.8), size: 7.6, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: 1.0), mono: true)
+        }
+
+        if dirtyRect.intersects(CGRect(x: layout.divider1X, y: 0, width: 1, height: bounds.height)) {
+            drawDivider(ctx: ctx, x: layout.divider1X, height: bounds.height)
+        }
+
+        // Zone 2: Live Battery Chips (L / R / CASE) with In-Ear Indicators
+        if dirtyRect.intersects(layout.batteryZone) {
+            let bat = connectedAirPodsBattery
+            let snap = airpodsControlSnapshot
+            let chips: [(label: String, pctStr: String, pctVal: Int?, placement: AirPodsEarPlacement?)] = [
+                ("L", bat?.left ?? "--", bat?.left.map { parsePercentInt($0) }, snap?.leftPlacement),
+                ("R", bat?.right ?? "--", bat?.right.map { parsePercentInt($0) }, snap?.rightPlacement),
+                ("CASE", bat?.caseLevel ?? "--", bat?.caseLevel.map { parsePercentInt($0) }, nil)
+            ]
+            let chipW: CGFloat = 68.0
+            let chipGap: CGFloat = 6.0
+            var cx = layout.batteryZone.minX
+            for chip in chips {
+                let cr = CGRect(x: cx, y: 3.5, width: chipW, height: 23.0)
+                let cp = CGPath(roundedRect: cr, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+                let pct = chip.pctVal ?? 0
+                let fillCol: NSColor
+                if chip.pctVal == nil {
+                    fillCol = NSColor(calibratedWhite: 0.32, alpha: 1.0)
+                } else if pct < 18 {
+                    fillCol = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: 1.0)
+                } else if pct < 36 {
+                    fillCol = NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: 1.0)
+                } else {
+                    fillCol = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 1.0)
+                }
+
+                ctx.saveGState()
+                ctx.setFillColor(NSColor(calibratedWhite: 0.125, alpha: 1.0).cgColor)
+                ctx.addPath(cp)
+                ctx.fillPath()
+                ctx.restoreGState()
+
+                drawText(chip.label, at: NSPoint(x: cr.minX + 5.5, y: cr.minY + 11.0), size: 7.5, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: 1.0), mono: true)
+
+                // Tiny in-ear indicator dot right beside L / R tag when actively worn
+                if let p = chip.placement, p == .inEar {
+                    ctx.saveGState()
+                    ctx.setFillColor(NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 0.95).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: cr.minX + 14.5, y: cr.minY + 13.5, width: 3.6, height: 3.6))
+                    ctx.restoreGState()
+                }
+
+                drawTextRight(chip.pctStr, rightX: cr.maxX - 5.5, y: cr.minY + 10.5, size: 8.6, weight: .bold, color: chip.pctVal != nil ? .white : NSColor(calibratedWhite: 0.45, alpha: 1.0), mono: true)
+
+                let barR = CGRect(x: cr.minX + 5.5, y: cr.minY + 4.0, width: cr.width - 11.0, height: 3.8)
+                drawRoundedBar(ctx: ctx, rect: barR, fraction: CGFloat(pct) / 100.0, fillColor: fillCol)
+
+                cx += chipW + chipGap
+            }
+        }
+
+        if dirtyRect.intersects(CGRect(x: layout.divider2X, y: 0, width: 1, height: bounds.height)) {
+            drawDivider(ctx: ctx, x: layout.divider2X, height: bounds.height)
+        }
+
+        // Zone 3: Interactive Listening Mode Pills (Off · Transparent · Adaptive · Noise Cancel)
+        let activeMode = airpodsControlSnapshot?.currentMode
+        for item in layout.modeButtons {
+            guard dirtyRect.intersects(item.rect) else { continue }
+            let mode = item.mode
+            let isSelected = (activeMode == mode)
+            let isPressed = (airpodsPressedMode == mode)
+            let modeAccent: NSColor
+            switch mode {
+            case .off:               modeAccent = NSColor(calibratedRed: 0.78, green: 0.82, blue: 0.88, alpha: 1.0)
+            case .transparency:      modeAccent = NSColor(calibratedRed: 0.24, green: 0.82, blue: 0.99, alpha: 1.0)
+            case .adaptive:          modeAccent = NSColor(calibratedRed: 0.20, green: 0.88, blue: 0.60, alpha: 1.0)
+            case .noiseCancellation: modeAccent = NSColor(calibratedRed: 0.48, green: 0.56, blue: 1.00, alpha: 1.0)
+            }
+
+            let path = CGPath(roundedRect: item.rect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+            ctx.saveGState()
+            if isPressed {
+                ctx.setFillColor(modeAccent.withAlphaComponent(0.46).cgColor)
+            } else if isSelected {
+                ctx.setFillColor(modeAccent.withAlphaComponent(0.26).cgColor)
+            } else {
+                ctx.setFillColor(NSColor(calibratedWhite: 0.115, alpha: 1.0).cgColor)
+            }
+            ctx.addPath(path)
+            ctx.fillPath()
+
+            if isSelected || isPressed {
+                ctx.setStrokeColor(modeAccent.withAlphaComponent(0.92).cgColor)
+                ctx.setLineWidth(1.1)
+            } else {
+                ctx.setStrokeColor(NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor)
+                ctx.setLineWidth(0.75)
+            }
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            let iconColor = (isSelected || isPressed) ? modeAccent : NSColor(calibratedWhite: 0.52, alpha: 1.0)
+            let textColor = (isSelected || isPressed) ? NSColor.white : NSColor(calibratedWhite: 0.58, alpha: 1.0)
+            let label = mode.shortLabel
+            let textW = measureTextWidth(label, size: 8.6, weight: .bold)
+            let symImg = cachedTintedSymbol(mode.sfSymbol, pointSize: 10.5, color: iconColor)
+            let symW = symImg?.size.width ?? 0
+            let symGap: CGFloat = symImg != nil ? 5.0 : 0
+            let totalContentW = symW + symGap + textW
+            let contentStartX = floor(item.rect.midX - totalContentW / 2.0)
+
+            if let img = symImg {
+                let sz = img.size
+                img.draw(in: NSRect(x: contentStartX, y: item.rect.midY - sz.height / 2.0, width: sz.width, height: sz.height))
+            }
+            drawText(label, at: NSPoint(x: contentStartX + symW + symGap, y: item.rect.minY + 7.2), size: 8.6, weight: .bold, color: textColor)
+        }
+
+        // Zone 4: Close Button
+        if dirtyRect.intersects(layout.closeRect) {
+            drawMediaButton(ctx: ctx, rect: layout.closeRect, symbol: "xmark", pressed: airpodsClosePressed, accent: nil)
         }
     }
 
@@ -4615,27 +5172,101 @@ final class CockpitView: NSView {
         return CGRect(x: floor((bounds.width - cardW) / 2.0), y: 1.0, width: cardW, height: bounds.height - 2.0)
     }
 
-    private func drawAirPodsBatteryToast(ctx: CGContext, name: String, battery: BluetoothBatteryInfo?, elapsed: TimeInterval) {
-        let cardRect = airPodsToastCardRect(name: name, battery: battery)
-        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: 9.0, cornerHeight: 9.0, transform: nil)
-        let fadeIn = CGFloat(min(1.0, max(0.0, elapsed / 0.22)))
-        let alpha = fadeIn * fadeIn * (3.0 - 2.0 * fadeIn)
+    private func drawAirPodsBatteryToast(ctx: CGContext, name: String, battery: BluetoothBatteryInfo?, elapsed: TimeInterval, duration: TimeInterval) {
+        let fullCardRect = airPodsToastCardRect(name: name, battery: battery)
+        let inDur: TimeInterval = 0.34
+        let outDur: TimeInterval = 0.36
+        let clampedElapsed = max(0.0, elapsed)
 
-        // Frosted dark OLED card with subtle ambient top sheen
+        @inline(__always)
+        func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> CGFloat {
+            let t = min(1.0, max(0.0, (x - edge0) / max(0.0001, edge1 - edge0)))
+            return CGFloat(t * t * (3.0 - 2.0 * t))
+        }
+
+        // Compute fluid Dynamic Island expansion progress (0.0 = collapsed pill / home visible, 1.0 = full toast)
+        let morphFrac: CGFloat
+        let isExiting: Bool
+        if clampedElapsed < inDur {
+            isExiting = false
+            let p = clampedElapsed / inDur
+            morphFrac = CGFloat(1.0 - pow(1.0 - p, 3.4))
+        } else if clampedElapsed > (duration - outDur) {
+            isExiting = true
+            let p = min(1.0, max(0.0, (clampedElapsed - (duration - outDur)) / outDur))
+            let eased = 1.0 - pow(1.0 - p, 3.0)
+            morphFrac = CGFloat(1.0 - eased)
+        } else {
+            isExiting = false
+            morphFrac = 1.0
+        }
+
+        let mf = Double(morphFrac)
+
+        // 1. Underlying screen smoothly recedes on entrance and settles cleanly back to 100% on exit (zero jump!)
+        if let backdrop = airpodsToastBackdrop, morphFrac < 0.995 {
+            let bgAlpha: CGFloat = isExiting
+                ? (1.0 - smoothstep(0.16, 0.90, mf))
+                : (1.0 - smoothstep(0.0, 0.78, mf))
+            let bgScaleX: CGFloat = isExiting
+                ? (1.0 - 0.025 * smoothstep(0.14, 1.0, mf))
+                : (1.0 - 0.032 * morphFrac)
+            if bgAlpha > 0.005 {
+                ctx.saveGState()
+                ctx.setAlpha(bgAlpha)
+                if abs(bgScaleX - 1.0) > 0.0005 {
+                    ctx.translateBy(x: bounds.midX, y: bounds.midY)
+                    ctx.scaleBy(x: bgScaleX, y: 1.0)
+                    ctx.translateBy(x: -bounds.midX, y: -bounds.midY)
+                }
+                ctx.interpolationQuality = .high
+                ctx.draw(backdrop, in: bounds)
+                ctx.restoreGState()
+            }
+        }
+
+        // 2. Dynamic Island card morphs smoothly from a centered 88pt pill -> fullCardRect (and back!)
+        let minPillW: CGFloat = 88.0
+        let curW = minPillW + (fullCardRect.width - minPillW) * morphFrac
+        let cardRect = CGRect(
+            x: floor((bounds.width - curW) / 2.0),
+            y: fullCardRect.minY,
+            width: curW,
+            height: fullCardRect.height
+        )
+        let cornerR: CGFloat = 9.0 + 4.0 * (1.0 - morphFrac)
+        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
+        let cardBgAlpha: CGFloat = isExiting
+            ? smoothstep(0.02, 0.45, mf)
+            : smoothstep(0.0, 0.30, mf)
+        let contentAlpha: CGFloat = isExiting
+            ? smoothstep(0.20, 0.85, mf)
+            : smoothstep(0.14, 0.78, mf)
+
+        guard cardBgAlpha > 0.005 else { return }
+
+        // Frosted dark OLED card with subtle ambient cyan rim
         ctx.saveGState()
-        ctx.setFillColor(NSColor(calibratedWhite: 0.085, alpha: alpha).cgColor)
+        ctx.setFillColor(NSColor(calibratedWhite: 0.085, alpha: cardBgAlpha).cgColor)
         ctx.addPath(cardPath)
         ctx.fillPath()
-        ctx.setStrokeColor(NSColor(calibratedRed: 0.32, green: 0.82, blue: 0.99, alpha: 0.34 * alpha).cgColor)
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.32, green: 0.82, blue: 0.99, alpha: 0.36 * cardBgAlpha).cgColor)
         ctx.setLineWidth(0.85)
         ctx.addPath(cardPath)
         ctx.strokePath()
         ctx.restoreGState()
 
+        guard contentAlpha > 0.005 else { return }
+        let alpha = contentAlpha
+
+        ctx.saveGState()
+        ctx.addPath(cardPath)
+        ctx.clip()
+
         // Left: 60 FPS Realistic Rotating AirPods Pro 2 + MagSafe Case (cropped zero-copy from sprite sheet!)
-        let spriteRect = CGRect(x: cardRect.minX + 10.0, y: cardRect.minY, width: 56.0, height: 28.0)
+        let spriteRect = CGRect(x: fullCardRect.minX + 10.0, y: fullCardRect.minY, width: 56.0, height: 28.0)
         if let sheet = airpodsSpriteSheet {
-            let frameIdx = Int(max(0, elapsed) * 60.0) % Self.airpodsTotalFrames
+            let frameIdx = Int(clampedElapsed * 60.0) % Self.airpodsTotalFrames
             let col = frameIdx % Self.airpodsSheetCols
             let row = frameIdx / Self.airpodsSheetCols
             // CGImage.cropping uses top-left pixel coordinates; our sheet rows are top-down!
@@ -4682,7 +5313,7 @@ final class CockpitView: NSView {
             let chipW: CGFloat = 68.0
             let chipGap: CGFloat = 5.0
             let totalW = CGFloat(chips.count) * chipW + CGFloat(chips.count - 1) * chipGap
-            var cx = cardRect.maxX - 10.0 - totalW
+            var cx = fullCardRect.maxX - 10.0 - totalW
 
             for chip in chips {
                 let cr = CGRect(x: cx, y: 4.0, width: chipW, height: 22.0)
@@ -4713,6 +5344,7 @@ final class CockpitView: NSView {
                 cx += chipW + chipGap
             }
         }
+        ctx.restoreGState()
     }
 
     private func parsePercentInt(_ raw: String) -> Int {
@@ -6119,7 +6751,8 @@ final class CockpitView: NSView {
         view.activeHUD = .airpodsToast(
             name: "AirPods Pro",
             battery: BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "93%", right: "94%", caseLevel: "96%", main: nil),
-            startTime: CFAbsoluteTimeGetCurrent() - 0.85
+            startTime: CFAbsoluteTimeGetCurrent() - 0.85,
+            duration: 5.2
         )
         saveFramed("toast-airpods.png")
         view.airpodsSpriteSheet = nil
@@ -6137,6 +6770,26 @@ final class CockpitView: NSView {
         saveFramed("inspector-power.png")
         view.activeHUD = .inspector(.network)
         saveFramed("inspector-network.png")
+
+        // 6b. Interactive AirPods Pro 2 Control Inspector
+        view.connectedAirPodsName = "AirPods Pro"
+        view.connectedAirPodsBattery = BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "76%", right: "75%", caseLevel: "96%", main: nil)
+        view.airpodsControlSnapshot = AirPodsControlSnapshot(
+            deviceID: 0,
+            currentMode: .noiseCancellation,
+            supportedModes: AirPodsListeningMode.displayOrder,
+            canSetMode: true,
+            leftPlacement: .inEar,
+            rightPlacement: .inEar
+        )
+        view.airpodsSpriteSheet = Self.loadAirPodsSpriteSheet()
+        view.airpodsInspectorStartTime = CFAbsoluteTimeGetCurrent() - 0.85
+        view.activeHUD = .inspector(.airpods)
+        saveFramed("inspector-airpods.png")
+        view.airpodsSpriteSheet = nil
+        view.airpodsControlSnapshot = nil
+        view.connectedAirPodsName = nil
+        view.connectedAirPodsBattery = nil
 
         // 7. Split Battery + Animated Mascot Cockpit (Claude, AGY, Codex) + Expanded Agent Inspector
         let sampleAgyStats = AgentSessionStats(

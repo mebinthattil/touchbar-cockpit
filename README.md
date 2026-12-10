@@ -6,57 +6,73 @@
 
 <p align="center">
   A lightweight native Swift Touch Bar daemon for Apple Silicon MacBook Pros.<br/>
-  Live hardware telemetry, eyes-free gestures, media scrubbing, a Dynamic Island–style audio waveform, and coding-agent alerts — in ~17 MB RAM with zero <code>sudo</code>.
+  Live hardware telemetry, 60 FPS hero-morph inspectors &amp; odometer digits, AirPods Pro 2 listening-mode controls, Apple Music–style word-synced lyrics, album-art theming, eyes-free gestures, and coding-agent / build alerts — in ~19 MB RAM with zero <code>sudo</code>.
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/cockpit-waveform.png" alt="TouchBarCockpit OLED Telemetry Cockpit with Live Audio Waveform" width="100%" />
+  <img src="docs/screenshots/cockpit-waveform-tinted.png" alt="TouchBarCockpit OLED Telemetry Cockpit with Album-Tinted Waveform & AirPods Battery" width="100%" />
 </p>
 
 ---
 
 ## Why?
 
-Static buttons on glass without tactile feedback always lose to keyboard shortcuts. Instead of fighting your keyboard, **TouchBarCockpit** turns the full 1004×30pt Retina OLED strip into the three things a mechanical keyboard can't do:
+Static buttons on glass without tactile feedback always lose to keyboard shortcuts. Instead of fighting your keyboard, **TouchBarCockpit** turns the full 1004×30pt Retina OLED strip into what a mechanical keyboard can't do:
 
-1. **A zero-screen-estate hardware HUD** — CPU sparkline + per-core E/P load bars, unified memory & swap pressure, M2/M1 SoC die temperature & SMC fan RPM, live system draw vs. charger wattage, network throughput + VPN/Tailscale/Proxy badges, and a 12-hour clock that transforms into a live audio FFT waveform when media plays.
-2. **An eyes-free analog gesture surface** — slide anywhere with 2 fingers for volume or 3 fingers for brightness, then drop to 1 finger mid-drag for fine precision. No icons taking up space, no looking down.
-3. **An ambient peripheral alert strip** — gently glows warm amber when your coding agent (Antigravity, Claude Code, Codex, or any long-running build) finishes its turn and waits for you, then pins a reminder in the thermal slot until you switch back to your terminal.
+1. **A zero-screen-estate hardware &amp; accessory HUD** — CPU sparkline + per-core E/P bars, unified memory &amp; swap pressure, M1/M2 SoC die temperature &amp; SMC fan RPM (splitting cleanly with active AI coding harnesses), live system draw vs. charger wattage, network throughput + VPN/Tailscale/Proxy badges (splitting 70/30 with AirPods battery when connected), and a 12-hour clock that transforms into an album-art-tinted live audio FFT waveform (with a 2.8s album cover showcase on track changes).
+2. **An eyes-free analog gesture surface** — slide anywhere with **2 fingers** for volume, **3 fingers** for display brightness, or **4 fingers** for keyboard backlight, drop to 1 finger mid-drag for fine precision, and tap the right-hand `%` to dismiss immediately. Sliders restore whichever expanded view you were in when they close.
+3. **Interactive AirPods Pro 2 &amp; Media surfaces** — native `BTAudioHAL` **Off / Transparent / Adaptive / Noise Cancel** controls + 60 FPS rotating AirPods Pro 2 model, and a dynamic album-art-themed Media Overlay with Spotify-iOS track swipes, 60 FPS word-by-word karaoke lyrics, and a 3-row animated micro-LED matrix scrubber.
+4. **An ambient peripheral alert strip** — gently glows warm amber when your coding agent (Antigravity, Claude Code, Codex) finishes its turn, or emerald/coral when a long-running shell build/test finishes.
 
 ---
 
-## Views & Features
+## Views &amp; Features
 
-### Hardware Telemetry + Dynamic Island Audio Waveform
-<img src="docs/screenshots/cockpit-waveform.png" alt="Telemetry Cockpit with Audio Waveform" width="100%" />
+### Hardware Telemetry + Dynamic Island Waveform + AirPods Slot
+<img src="docs/screenshots/cockpit-waveform-tinted.png" alt="Telemetry Cockpit with Album-Tinted Waveform & 70/30 AirPods Slot" width="100%" />
+<img src="docs/screenshots/cockpit-art-flash.png" alt="Track-Change Album Cover Showcase" width="100%" />
 
-* **CPU** — 48-second rolling sparkline + per-core vertical bars (E-cores in cyan, P-cores in amber). Tap for top 3 CPU processes.
-* **RAM** — Segmented Activity Monitor–style bar (`Active` / `Wired` / `Compressed`) + live `SW` swap alert badge. Tap for top 3 memory consumers.
-* **SoC Thermal & Fan** — Live die temperature (`IOHIDEventSystemClient`) and SMC fan RPM (`AppleSMC`). Tap for peak die temp and fan load %.
-* **Dual Power (1 Hz SMC)** — Reads real-time `PSTR` (system draw) and `PDTR` (charger pull) directly from `AppleSMC` every second — not the 30s-cached battery telemetry. Tap for PD adapter & net battery flow.
-* **Network & Privacy** — Live `↓ / ↑` throughput in `B` / `KB` / `MB` with dual sparklines, plus glowing `T` (Tailscale), `V` (VPN), and `P` (system proxy) indicators.
-* **Clock ↔ Live Audio Waveform** — Shows 12-hour time when quiet. When audio plays, automatically switches to a 6-band real-time `vDSP` FFT waveform captured via macOS's native CoreAudio Process Tap (no virtual audio drivers, tears down completely at `0%` CPU when silent).
+* **60 FPS Odometer Digits &amp; Hero-Morph Transitions** — SwiftUI-style `.contentTransition(.numericText())` rolling digits across telemetry counters, media elapsed time, and slider percentages. Tapping any home panel smoothly morphs open a full-width live inspector at **60 FPS** and collapses seamlessly back into that panel on close.
+* **CPU &amp; RAM** — 48s rolling sparkline + per-core E/P load bars; segmented Activity Monitor bar (`Active` / `Wired` / `Compressed`) + swap alert badge. Tap for live expanded inspectors with top 3 processes (native `libproc` + `KERN_PROCARGS2`, zero `/bin/ps` forks).
+* **SoC Thermal &amp; Active Coding Harness Slot** — Live die temperature (`IOHIDEventSystemClient`) and SMC fan RPM (`AppleSMC`). Automatically splits 50/50 only while **Claude Code** (animated Clawd mascot), **Antigravity**, or **Codex** has an active session — tap the harness half for live context window %, quotas, cache hit %, and 24h model usage.
+* **Dual Power (1 Hz SMC)** — Real-time `PSTR` (system draw) and `PDTR` (charger pull) straight from `AppleSMC` every second.
+* **Network &amp; 70/30 AirPods Battery Split** — Live `↓ / ↑` throughput with dual sparklines and `T` (Tailscale) / `V` (VPN) / `P` (proxy) badges. When AirPods are connected, splits 70/30 to show live buds + case percentages at a glance.
+* **Album-Tinted Waveform &amp; Track-Change Art** — Native CoreAudio Process Tap + `vDSP` FFT waveform harmonized to the current song's album cover. On song changes, smoothly displays the new album cover for 2.8 seconds before crossfading back into the waveform.
 
-### Media Overlay & Scrubber
-<img src="docs/screenshots/media-overlay.png" alt="Media Overlay with Album Cover, App Logo, and Scrubber" width="100%" />
+### Interactive AirPods Pro 2 Control Center &amp; 60 FPS Connect Toast
+<img src="docs/screenshots/inspector-airpods.png" alt="Interactive AirPods Pro 2 Listening Mode & Battery Inspector" width="100%" />
+<img src="docs/screenshots/toast-airpods.png" alt="60 FPS Rotating AirPods Pro 2 Battery Toast" width="100%" />
 
-* **Tap the waveform / clock** to open the pinned Media Overlay without pausing playback (stays open until you tap `✕`, auto-updating when tracks advance).
-* **Long-press anywhere (~0.4s)** to immediately pause playback and bring up the Media Overlay (auto-dismisses after 10s of inactivity).
-* Displays rounded **album cover art** (Apple Music & Spotify), **smooth marquee scrolling** for long track/artist names, the **playing app's icon** (Apple Music, Spotify, Zen, Chrome, IINA, VLC), and an **Apple-style progress scrubber** (or `-10s` / jog scrubber / `+10s` for browser video tabs like YouTube).
+* **Tap the home AirPods slot** to open a persistent, full-width AirPods Control Inspector (60 FPS morph open/close, never auto-dismisses).
+* **Native Listening Mode Controls (`BTAudioHAL`)** — 1-tap instant switching between **Off**, **Transparent**, **Adaptive**, and **Noise Cancel** via native CoreAudio (`'lstm'`/`'lsms'`, < 1 ms, zero subprocesses), with live CoreAudio listeners so squeezing your AirPods stem or removing an earbud updates the Touch Bar in real time.
+* **60 FPS Rotating AirPods Pro 2 + Live In-Ear Detection** — Lazily loaded 360-frame transparent OLED sprite sheet (freed immediately on dismiss for 0 extra idle RAM) alongside `L` / `R` / `CASE` battery chips and live `BOTH IN EAR` / `LEFT IN EAR` / `RIGHT IN EAR` status.
+* **Event-Driven Connect Toast** — Automatically pops a 5.2s Dynamic Island toast with the 60 FPS rotating AirPods Pro 2 and battery levels whenever AirPods connect (zero polling).
 
-### Eyes-Free Volume & Brightness Gestures
+### Media Overlay, 60 FPS Word-Synced Lyrics &amp; Matrix Scrubber
+<img src="docs/screenshots/media-overlay-lyrics.png" alt="Media Overlay with Album-Art Theme, 60fps Word-Synced Lyrics, and Matrix Scrubber" width="100%" />
+<img src="docs/screenshots/media-overlay.png" alt="Media Overlay with Expanded Animated Matrix Scrubber" width="100%" />
+
+* **Album-Art Dynamic Color Theming** — Samples the dominant OLED-vibrant hue from the current album cover once per track and smoothly crossfades across Play/Pause, the lyrics glow, the matrix scrubber, and the home waveform.
+* **Spotify-iOS Track Swipe + Full Multi-Artist Support** — Swipe left/right on the song metadata to skip to the Next / Previous track (removing dedicated prev/next buttons to expand lyrics to **360pt**). Fetches full collaborating artist lists per Spotify track ID with marquee scrolling.
+* **60 FPS Apple Music–Style Word-Synced Lyrics** — Sub-pixel feathered liquid-light sweep across words/syllables (TTML via Better Lyrics / Unison, with LRCLIB fallback) and Apple-style fade-out/fade-in line transitions. **Swipe left/right** on lyrics to jump lines; **hold 0.4s + slide** for live per-track **Sync Nudge** (`±0.1s` steps).
+* **Ultrathink-Inspired Animated Matrix Scrubber** — Lively 3-row iridescent micro-LED lattice harmonized to the album cover's palette with white-hot crest sparkles and a glowing playhead cursor (pauses cleanly when playback pauses).
+
+### Eyes-Free Volume, Display Brightness &amp; Keyboard Backlight Sliders
 <img src="docs/screenshots/slider-volume.png" alt="Volume Slider HUD" width="100%" />
+<img src="docs/screenshots/slider-keyboard.png" alt="4-Finger Keyboard Backlight Slider HUD" width="100%" />
 
-* **2-finger slide anywhere** → Volume (1/64th fine native HID steps + macOS main-display HUD popup). **2-finger tap** → Mute toggle.
-* **3-finger slide anywhere** → Built-in display brightness (1/64th fine native HID steps + macOS main-display HUD popup).
-* **Zero-jump handoff to 1 finger** — lift extra fingers (`3 → 1` or `2 → 1`) mid-drag with zero jump to switch to finer `0.65×` sensitivity. The slider lingers for 3 seconds after lifting so you can drop 1 finger back down for final adjustments.
+* **2-finger slide anywhere** → Volume (`1/64` native HID steps + macOS HUD). **2-finger tap** → Mute toggle.
+* **3-finger slide anywhere** → Built-in display brightness (55 ms arrival guard so landing 4 fingers never bumps display brightness).
+* **4-finger slide anywhere** → Keyboard backlight brightness (`light.min` / `light.max`, lavender OLED slider).
+* **60 FPS rolling `%` digits &amp; instant dismiss** — Drop to 1 finger mid-drag for `0.65×` fine precision; tap the right-hand `%` readout to dismiss immediately; automatically returns to whichever expanded view (Media / Inspector / AirPods) was open before swiping.
 
-### Coding Agent Turn-Complete Alerts
+### Coding Agent &amp; Long-Command Completion Alerts
 <img src="docs/screenshots/agent-flash.png" alt="Full-Width Amber Agent Alert" width="100%" />
-<img src="docs/screenshots/cockpit-agent-waiting.png" alt="Persistent Amber Waiting Badge" width="100%" />
+<img src="docs/screenshots/flash-cmd-ok.png" alt="Long-Command Build Success Flash" width="100%" />
+<img src="docs/screenshots/flash-cmd-fail.png" alt="Long-Command Build Failure Flash" width="100%" />
 
-* When an agent finishes its turn, the entire Touch Bar gently breathes warm amber for 3.2 seconds, then replaces the thermal panel with a persistent **`✦ <AGENT> WAITING`** badge.
-* Switching to **Ghostty, kitty, iTerm2, Warp, or Terminal** automatically clears the badge back to live temps (event-driven via `NSWorkspace`, zero polling). Tapping the badge jumps straight to your terminal and clears it.
+* **Terminal-Aware Agent Alerts** — Full-width 3.2s warm amber breathing glow when Antigravity, Claude Code, or Codex finishes its turn. Persists a **`✦ <AGENT> WAITING`** badge in the thermal slot **only when you're outside your terminal** (clears automatically when switching back to Ghostty, kitty, iTerm2, Warp, or Terminal).
+* **Long-Command / Build Flashes** — Source `Scripts/shell-cmd-hook.zsh` in `~/.zshrc` for zero-polling zsh notifications: any non-interactive command taking `≥ 10s` flashes full-width emerald (`✓ SWIFT BUILD DONE · 18s`) or coral (`✕ PYTEST FAILED · 12s`) for 3 seconds (tap to dismiss).
 
 ---
 
@@ -67,25 +83,16 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 | **2-finger slide anywhere** | Adjust volume (drop to 1 finger for fine control) |
 | **2-finger tap anywhere** | Toggle mute |
 | **3-finger slide anywhere** | Adjust display brightness (drop to 1 finger for fine control) |
-| **Tap waveform / clock** | Open pinned Media Overlay without pausing |
-| **Long-press anywhere (~0.4s)** | Pause media & open auto-dismissing Media Overlay |
-| **Single-tap `Fn`** | Pause cockpit & restore macOS's native Touch Bar (tap `Fn` again to resume) |
-| **Single-tap any cockpit panel** | Show inline breakdown (top CPU/RAM procs, peak temp/fan, PD power, VPN/proxy) |
+| **4-finger slide anywhere** | Adjust keyboard backlight (drop to 1 finger for fine control) |
+| **Tap right-hand `%` on slider** | Dismiss slider immediately (returns to previous expanded view or home) |
+| **Tap waveform / clock** | Morph open pinned Media Overlay without pausing |
+| **Long-press anywhere (~0.4s)** | Pause media &amp; open auto-dismissing Media Overlay |
+| **Swipe song title/art (Media)** | Spotify-iOS swipe left = Next track, swipe right = Previous track |
+| **Swipe / Hold lyrics (Media)** | Swipe = jump prev/next line; Hold 0.4s + slide = live sync nudge (`±0.1s`) |
+| **Tap AirPods slot (Home)** | Morph open persistent AirPods Pro 2 Control Center (Off/Trans/Adaptive/ANC) |
+| **Tap any telemetry panel** | 60 FPS hero-morph into live expanded Inspector (CPU/RAM/Thermal/Agent/Power/Net) |
+| **Single-tap `Fn`** | Pause cockpit &amp; restore macOS's native Touch Bar (tap `Fn` again to resume) |
 | **Menu bar Touch Bar icon** | Live summary, Keep Awake (`IOPMAssertion`), Pause/Resume, Re-attach, Quit |
-
----
-
-## Measured Resource Footprint
-
-Measured via `top` on a 13" M2 MacBook Pro (macOS Tahoe):
-
-| State | CPU (of 1 E-core) | Idle Wakeups | Private RAM |
-| :--- | :---: | :---: | :---: |
-| **Idle / Coding (Clock mode)** | **0.6% – 0.9%** | **0 / sec** | **~17 MB** |
-| **Audio Playing (15 FPS FFT waveform)** | **~2.9%** | **~2 / sec** | **~18 MB** |
-| **Paused (`Fn`) / Display Asleep** | **~0.0%** | **0 / sec** | **~17 MB** |
-
-Because the Touch Bar is OLED and ~85% of the cockpit is pure `#000000` black, the display strip itself draws less power than Apple's solid-gray Control Strip.
 
 ---
 
@@ -96,7 +103,7 @@ Because the Touch Bar is OLED and ~85% of the cockpit is pure `#000000` black, t
 * macOS 14.2+ (uses CoreAudio Process Taps)
 * Xcode Command Line Tools (`xcode-select --install`)
 
-### Build & Run
+### Build &amp; Run
 ```bash
 git clone https://github.com/mebinthattil/touchbar-cockpit.git
 cd touchbar-cockpit
@@ -115,31 +122,31 @@ open build/TouchBarCockpit.app
 ```
 
 ### Recommended One-Time Setup
-1. **Accessibility (for native macOS HUD popups & zero-polling `Fn` tap):** Click the menu bar Touch Bar icon → **Enable macOS HUD Popup (Grant Accessibility)...** and enable `TouchBarCockpit`.
-2. **Disable `Fn` Emoji Picker (optional):** If tapping `Fn` opens macOS's Emoji picker, set **System Settings → Keyboard → Press 🌐 key to → Do Nothing** (or run `defaults write com.apple.HIToolbox AppleFnUsageType -int 0`).
-3. **System Audio Recording Only & Automation:** macOS will prompt once when you play audio (for the live FFT waveform) and once when opening Media Overlay with Apple Music or Spotify (for album art & scrubbing).
+1. **Accessibility (for native macOS HUD popups &amp; zero-polling `Fn` tap):** Click the menu bar Touch Bar icon → **Enable macOS HUD Popup (Grant Accessibility)...** and enable `TouchBarCockpit`.
+2. **Disable `Fn` Emoji Picker (optional):** Set **System Settings → Keyboard → Press 🌐 key to → Do Nothing** (or run `defaults write com.apple.HIToolbox AppleFnUsageType -int 0`).
+3. **System Audio Recording Only &amp; Automation:** macOS will prompt once when you play audio (for the live FFT waveform) and once when opening Media Overlay with Apple Music or Spotify (for album art &amp; scrubbing).
 
 ---
 
-## Coding Agent Hooks
+## Agent &amp; Shell Hooks
 
-Trigger the amber turn-complete alert from any tool or script via the built-in `--flash` flag (~4ms, zero-polling `DistributedNotificationCenter`):
+Trigger alerts from any local script via CLI flags (~4 ms, zero-polling `DistributedNotificationCenter`):
 
 ```bash
-build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --flash "Build"
+# Agent turn-complete warm amber flash
+build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --flash "Claude"
+
+# Long-command completion emerald / coral flash
+build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --cmd-done ok 18s "swift build"
+build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --cmd-done fail 12s "pytest"
+
+# Preview the 60 FPS rotating AirPods Pro 2 battery toast
+build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --airpods-toast
 ```
 
-* **Antigravity (`~/.gemini/config/hooks.json`):** Add a `Stop` hook calling `Scripts/notify-agent-ready.sh agy`.
-* **Claude Code (`~/.claude/settings.json`):** Add `Stop` and `Notification` hooks calling `Scripts/notify-agent-ready.sh Claude`.
-* **Codex (`~/.codex/config.toml`):** Point `notify` to `Scripts/codex-notify-wrapper.sh` (preserves Codex Computer Use's `turn-ended` hook if installed).
-
-### Remote SSH Agent Alerts (Zero-Polling Authenticated Unix Socket)
-
-`TouchBarCockpit` also hosts an event-driven (kqueue, 0% idle CPU) local Unix socket at `~/.cache/touchbar-cockpit/alert.sock` (`0600` socket inside a `0700` dir) authenticated with an auto-generated 256-bit shared token (`~/.cache/touchbar-cockpit/alert.token`, `0600`).
-
-* Forward remote loopback TCP into the local socket via OpenSSH (`RemoteForward 127.0.0.1:47891 ~/.cache/touchbar-cockpit/alert.sock`) — zero TCP ports opened on macOS and zero stale Unix sockets on remote hosts after disconnects.
-* Remote `agy`, Claude Code, and Codex hooks send a single fire-and-forget line (`v1 <64-hex-token> <agent>\n`) to `127.0.0.1:47891` (verified in constant time, label-sanitized, and rate-limited).
-* If using the `ghostty-warp` setup, running `gw-ssh-setup <host>` installs `~/.local/bin/gw-notify-ready`, syncs the `0600` token over stdin, and registers hooks for `agy`, Claude Code, and Codex automatically.
+* **Zsh Long-Command Hook:** Source `Scripts/shell-cmd-hook.zsh` in your `~/.zshrc` (flashes for non-interactive commands ≥ 10s).
+* **Antigravity / Claude Code / Codex:** Wire `Stop` / `notify` hooks to `Scripts/notify-agent-ready.sh` or `Scripts/codex-notify-wrapper.sh`.
+* **Remote SSH Alerts (Zero-Polling Authenticated Unix Socket):** Forward `RemoteForward 127.0.0.1:47891 ~/.cache/touchbar-cockpit/alert.sock` over SSH and send `v1 <token> <agent>\n` or `v1 <token> cmd:ok:<dur>:<cmd>\n` (token at `~/.cache/touchbar-cockpit/alert.token`, `0600`).
 
 ---
 
@@ -147,17 +154,21 @@ build/TouchBarCockpit.app/Contents/MacOS/TouchBarCockpit --flash "Build"
 
 ```text
 Sources/
-├── CPrivateAPIs/                   # DFRFoundation, DisplayServices, AppleSMC (PSTR/PDTR/F0Ac), IOHID thermals, ARM64 atomics
+├── CPrivateAPIs/                   # DFRFoundation, DisplayServices, Keyboard Backlight, AppleSMC, IOHID, libproc, ARM64 atomics
 └── TouchBarCockpit/
-    ├── main.swift                  # Bootstrap, single-instance guard, --flash & --render-screenshots CLI
-    ├── AppDelegate.swift           # Coalesced 1 Hz loop, event-driven Fn toggle, sleep/wake & terminal focus observers
-    ├── RemoteAlertSocketServer.swift # Zero-polling kqueue Unix socket listener for token-authenticated SSH agent alerts
-    ├── Telemetry/                  # CPUSampler, MemorySampler, ThermalSampler, PowerSampler, NetworkSampler, AudioSpectrumTap
-    ├── Controls/                   # AudioController, BrightnessController, MediaController, KeepAwakeManager
-    └── UI/                         # TouchBarController, CockpitView (CoreGraphics OLED renderer + multi-touch gestures)
+    ├── main.swift                  # Bootstrap, single-instance guard, --flash / --cmd-done / --airpods-toast / --render-screenshots
+    ├── AppDelegate.swift           # Coalesced 1 Hz loop, event-driven Fn toggle, sleep/wake, AirPods & terminal focus observers
+    ├── RemoteAlertSocketServer.swift # Zero-polling kqueue Unix socket listener for token-authenticated SSH alerts
+    ├── Telemetry/                  # CPUSampler, MemorySampler, ThermalSampler, PowerSampler, NetworkSampler, AgentHarnessMonitor, AudioSpectrumTap
+    ├── Controls/                   # AudioController (+ BTAudioHAL AirPods modes), BrightnessController, MediaController, LyricsProvider, KeepAwakeManager
+    └── UI/                         # TouchBarController, CockpitView (CoreGraphics OLED + 60fps morphs/matrix/AirPods), NumericTextRoller, AgentMascotRenderer
+Resources/
+├── AppIcon.icns / AppIcon-1024.png # App icon
+└── airpods_pro_2_sheet.png         # 360-frame 60 FPS transparent OLED rotating AirPods Pro 2 sprite sheet
 Scripts/
-├── build-app.sh                    # Release build, .app bundle packaging, Apple Development / ad-hoc signing
+├── build-app.sh                    # Release build, .app packaging, Apple Development / ad-hoc signing
 ├── install-launchagent.sh          # Login LaunchAgent installer / uninstaller
+├── shell-cmd-hook.zsh              # Zero-polling zsh preexec/precmd hook for long commands (>= 10s)
 ├── notify-agent-ready.sh           # Hook script for Antigravity / Claude Code
 └── codex-notify-wrapper.sh         # Codex notify wrapper
 ```

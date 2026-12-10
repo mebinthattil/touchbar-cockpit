@@ -55,8 +55,57 @@ struct BluetoothBatteryInfo {
     }
 }
 
+enum AirPodsListeningMode: UInt32, CaseIterable, Equatable {
+    case off = 1
+    case transparency = 3
+    case adaptive = 4
+    case noiseCancellation = 2
+
+    var shortLabel: String {
+        switch self {
+        case .off: return "OFF"
+        case .transparency: return "TRANSPARENT"
+        case .adaptive: return "ADAPTIVE"
+        case .noiseCancellation: return "NOISE CANCEL"
+        }
+    }
+
+    var sfSymbol: String {
+        switch self {
+        case .off: return "person.fill"
+        case .transparency: return "person.wave.2.fill"
+        case .adaptive: return "sparkles"
+        case .noiseCancellation: return "waveform.and.person.filled"
+        }
+    }
+
+    static let displayOrder: [AirPodsListeningMode] = [.off, .transparency, .adaptive, .noiseCancellation]
+}
+
+enum AirPodsEarPlacement: UInt32, Equatable {
+    case unknown = 0
+    case inEar = 1
+    case outOfEar = 2
+    case inCase = 3
+}
+
+struct AirPodsControlSnapshot: Equatable {
+    let deviceID: AudioDeviceID
+    let currentMode: AirPodsListeningMode?
+    let supportedModes: [AirPodsListeningMode]
+    let canSetMode: Bool
+    let leftPlacement: AirPodsEarPlacement
+    let rightPlacement: AirPodsEarPlacement
+}
+
 final class AudioController {
     static let shared = AudioController()
+
+    // BTAudioHAL native CoreAudio selectors for Apple AirPods listening modes & ear placement
+    private static let propListeningMode: AudioObjectPropertySelector = 0x6C73_746D        // 'lstm'
+    private static let propListeningModeSupport: AudioObjectPropertySelector = 0x6C73_6D73 // 'lsms'
+    private static let propEarPlacement: AudioObjectPropertySelector = 0x6965_7362         // 'iesb'
+    private static let propPrimaryEar: AudioObjectPropertySelector = 0x7072_6973           // 'pris'
 
     private let btQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.btbattery", qos: .utility)
     private var listenersInstalled = false
@@ -64,6 +113,9 @@ final class AudioController {
     private var lastKnownBTDeviceIDs: Set<AudioDeviceID> = []
     private var lastToastTime: CFAbsoluteTime = 0
     private var airpodsRefreshTimer: DispatchSourceTimer?
+    private var observedAirPodsDeviceID: AudioDeviceID = kAudioObjectUnknown
+    private var observedAirPodsModeListener: AudioObjectPropertyListenerBlock?
+    private var observedAirPodsEarListener: AudioObjectPropertyListenerBlock?
 
     /// Fired on DispatchQueue.main when a Bluetooth headset connects or default output changes (event-driven, 0 polling).
     var onOutputDeviceChanged: ((_ device: AudioOutputDevice, _ battery: BluetoothBatteryInfo?, _ showToast: Bool) -> Void)?
@@ -388,6 +440,210 @@ final class AudioController {
             return nil
         }
         return nil
+    }
+
+    // MARK: - AirPods Native Listening Mode & Ear Placement Control (BTAudioHAL CoreAudio)
+    func findAirPodsControlDeviceID() -> AudioDeviceID? {
+        let outputs = listOutputDevices().filter { $0.isAirPods }
+        var lstmAddr = AudioObjectPropertyAddress(
+            mSelector: Self.propListeningMode,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for dev in outputs {
+            if AudioObjectHasProperty(dev.id, &lstmAddr) {
+                return dev.id
+            }
+        }
+        return outputs.first?.id
+    }
+
+    func readAirPodsControlSnapshot(deviceID explicitID: AudioDeviceID? = nil) -> AirPodsControlSnapshot? {
+        guard let devID = explicitID ?? findAirPodsControlDeviceID() else { return nil }
+
+        // 1. Current listening mode ('lstm') & settability
+        var lstmAddr = AudioObjectPropertyAddress(
+            mSelector: Self.propListeningMode,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var currentMode: AirPodsListeningMode? = nil
+        var canSet = false
+        if AudioObjectHasProperty(devID, &lstmAddr) {
+            var raw: UInt32 = 0
+            var sz = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(devID, &lstmAddr, 0, nil, &sz, &raw) == noErr {
+                currentMode = AirPodsListeningMode(rawValue: raw)
+            }
+            var settable: DarwinBoolean = false
+            if AudioObjectIsPropertySettable(devID, &lstmAddr, &settable) == noErr {
+                canSet = settable.boolValue
+            }
+        }
+
+        // 2. Supported modes bitmask ('lsms': bit0=ANC, bit1=Transparency, bit2=Adaptive)
+        var lsmsAddr = AudioObjectPropertyAddress(
+            mSelector: Self.propListeningModeSupport,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var supported: [AirPodsListeningMode] = []
+        if AudioObjectHasProperty(devID, &lsmsAddr) {
+            var mask: UInt32 = 0
+            var sz = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(devID, &lsmsAddr, 0, nil, &sz, &mask) == noErr {
+                supported.append(.off)
+                if (mask & 0b010) != 0 { supported.append(.transparency) }
+                if (mask & 0b100) != 0 { supported.append(.adaptive) }
+                if (mask & 0b001) != 0 { supported.append(.noiseCancellation) }
+            }
+        }
+        if supported.isEmpty && currentMode != nil {
+            supported = AirPodsListeningMode.displayOrder
+        }
+
+        // 3. In-ear placement ('iesb' + 'pris': 1 = in ear, 2 = out, 3 = in case)
+        var leftPlace: AirPodsEarPlacement = .unknown
+        var rightPlace: AirPodsEarPlacement = .unknown
+        var iesbAddr = AudioObjectPropertyAddress(
+            mSelector: Self.propEarPlacement,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectHasProperty(devID, &iesbAddr) {
+            var pair: [UInt32] = [0, 0]
+            var sz = UInt32(2 * MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(devID, &iesbAddr, 0, nil, &sz, &pair) == noErr {
+                var pris: UInt32 = 1 // 1 = left is primary, 2 = right is primary
+                var prisAddr = AudioObjectPropertyAddress(
+                    mSelector: Self.propPrimaryEar,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                var psz = UInt32(MemoryLayout<UInt32>.size)
+                _ = AudioObjectGetPropertyData(devID, &prisAddr, 0, nil, &psz, &pris)
+                let primary = AirPodsEarPlacement(rawValue: pair[0]) ?? .unknown
+                let secondary = AirPodsEarPlacement(rawValue: pair[1]) ?? .unknown
+                if pris == 2 {
+                    rightPlace = primary
+                    leftPlace = secondary
+                } else {
+                    leftPlace = primary
+                    rightPlace = secondary
+                }
+            }
+        }
+
+        return AirPodsControlSnapshot(
+            deviceID: devID,
+            currentMode: currentMode,
+            supportedModes: supported,
+            canSetMode: canSet,
+            leftPlacement: leftPlace,
+            rightPlacement: rightPlace
+        )
+    }
+
+    /// Switches AirPods listening mode natively via BTAudioHAL ('lstm') in < 1ms with verified readback.
+    func setAirPodsListeningMode(_ mode: AirPodsListeningMode, completion: @escaping (AirPodsControlSnapshot?) -> Void) {
+        btQueue.async { [weak self] in
+            guard let self = self, let devID = self.findAirPodsControlDeviceID() else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
+            var addr = AudioObjectPropertyAddress(
+                mSelector: Self.propListeningMode,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var raw = mode.rawValue
+            let status = AudioObjectSetPropertyData(
+                devID,
+                &addr,
+                0,
+                nil,
+                UInt32(MemoryLayout<UInt32>.size),
+                &raw
+            )
+            let immediate = self.readAirPodsControlSnapshot(deviceID: devID)
+            DispatchQueue.main.async { completion(immediate) }
+
+            // Firmware confirmation readback after 220ms in case AirPods take a beat to settle
+            if status == noErr {
+                self.btQueue.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+                    let confirmed = self?.readAirPodsControlSnapshot(deviceID: devID)
+                    DispatchQueue.main.async { completion(confirmed) }
+                }
+            }
+        }
+    }
+
+    /// Refreshes live AirPods battery once on demand on `.utility` queue (used when opening AirPods Inspector).
+    func refreshConnectedAirPodsBatteryNow() {
+        btQueue.async { [weak self] in
+            self?.refreshConnectedAirPodsSync()
+        }
+    }
+
+    /// Installs real-time CoreAudio listeners on 'lstm' & 'iesb' ONLY while the AirPods Inspector is open.
+    func startObservingAirPodsControl(onChange: @escaping (AirPodsControlSnapshot?) -> Void) {
+        stopObservingAirPodsControl()
+        guard let devID = findAirPodsControlDeviceID() else { return }
+        observedAirPodsDeviceID = devID
+
+        var lstmAddr = AudioObjectPropertyAddress(
+            mSelector: Self.propListeningMode,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let modeBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            let snap = self.readAirPodsControlSnapshot(deviceID: devID)
+            DispatchQueue.main.async { onChange(snap) }
+        }
+        if AudioObjectHasProperty(devID, &lstmAddr),
+           AudioObjectAddPropertyListenerBlock(devID, &lstmAddr, btQueue, modeBlock) == noErr {
+            observedAirPodsModeListener = modeBlock
+        }
+
+        var iesbAddr = AudioObjectPropertyAddress(
+            mSelector: Self.propEarPlacement,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let earBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            let snap = self.readAirPodsControlSnapshot(deviceID: devID)
+            DispatchQueue.main.async { onChange(snap) }
+        }
+        if AudioObjectHasProperty(devID, &iesbAddr),
+           AudioObjectAddPropertyListenerBlock(devID, &iesbAddr, btQueue, earBlock) == noErr {
+            observedAirPodsEarListener = earBlock
+        }
+    }
+
+    func stopObservingAirPodsControl() {
+        let devID = observedAirPodsDeviceID
+        guard devID != kAudioObjectUnknown else { return }
+        if let blk = observedAirPodsModeListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: Self.propListeningMode,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(devID, &addr, btQueue, blk)
+            observedAirPodsModeListener = nil
+        }
+        if let blk = observedAirPodsEarListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: Self.propEarPlacement,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(devID, &addr, btQueue, blk)
+            observedAirPodsEarListener = nil
+        }
+        observedAirPodsDeviceID = kAudioObjectUnknown
     }
 
     // MARK: - Volume Control
