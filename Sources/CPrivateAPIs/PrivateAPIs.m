@@ -6,6 +6,9 @@
 #import <IOKit/hidsystem/IOHIDLib.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <libproc.h>
+#import <sys/sysctl.h>
+#import <mach/mach_time.h>
 
 // ============================================================================
 // MARK: - DFRFoundation (System-Modal Touch Bar)
@@ -648,4 +651,152 @@ TBSMCPowerInfo TBReadSMCPowerInfo(void) {
         }
     }
     return info;
+}
+
+// ============================================================================
+// MARK: - Zero-Fork Native Process Inspection (libproc + KERN_PROCARGS2)
+// ============================================================================
+
+static int TBMaxArgMax(void) {
+    static int argmax = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        int mib[2] = { CTL_KERN, KERN_ARGMAX };
+        size_t sz = sizeof(argmax);
+        if (sysctl(mib, 2, &argmax, &sz, NULL, 0) != 0 || argmax <= 0) {
+            argmax = 65536;
+        }
+        if (argmax > 262144) argmax = 262144;
+    });
+    return argmax;
+}
+
+NSArray<NSString *> *TBListInteractiveTTYCommandLines(void) {
+    NSMutableArray<NSString *> *results = [NSMutableArray array];
+    int estimated = proc_listallpids(NULL, 0);
+    if (estimated <= 0) return results;
+
+    int capacity = estimated + 64;
+    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * (size_t)capacity);
+    if (!pids) return results;
+
+    int count = proc_listallpids(pids, (int)(sizeof(pid_t) * (size_t)capacity));
+    if (count <= 0) {
+        free(pids);
+        return results;
+    }
+
+    int maxBuf = TBMaxArgMax();
+    char *argBuf = (char *)malloc((size_t)maxBuf);
+    if (!argBuf) {
+        free(pids);
+        return results;
+    }
+
+    for (int i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+
+        struct proc_bsdinfo bsd;
+        int ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd));
+        if (ret != (int)sizeof(bsd)) continue;
+
+        // Require an attached controlling TTY (excludes detached daemons whose e_tdev == -1 / 0)
+        if (bsd.e_tdev == (dev_t)-1 || bsd.e_tdev == 0) continue;
+
+        int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
+        size_t size = (size_t)maxBuf;
+        if (sysctl(mib, 3, argBuf, &size, NULL, 0) != 0 || size < sizeof(int)) {
+            continue;
+        }
+
+        int argc = 0;
+        memcpy(&argc, argBuf, sizeof(int));
+        if (argc <= 0 || argc > 64) argc = 16;
+
+        char *p = argBuf + sizeof(int);
+        char *end = argBuf + size;
+
+        // Skip exec_path (NUL-terminated) and trailing NUL padding
+        while (p < end && *p != '\0') p++;
+        while (p < end && *p == '\0') p++;
+
+        NSMutableString *cmdLine = [NSMutableString string];
+        int parsedArgs = 0;
+        while (p < end && parsedArgs < argc && parsedArgs < 12) {
+            size_t len = strnlen(p, (size_t)(end - p));
+            if (len > 0) {
+                NSString *arg = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
+                if (arg.length > 0) {
+                    if (cmdLine.length > 0) [cmdLine appendString:@" "];
+                    [cmdLine appendString:arg];
+                }
+                parsedArgs++;
+            }
+            p += len + 1;
+            if (cmdLine.length > 512) break;
+        }
+
+        if (cmdLine.length > 0) {
+            [results addObject:cmdLine];
+        }
+    }
+
+    free(argBuf);
+    free(pids);
+    return results;
+}
+
+NSArray<NSDictionary<NSString *, id> *> *TBReadProcessSnapshots(void) {
+    static double machToNs = 1.0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        mach_timebase_info_data_t tb;
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0) {
+            machToNs = (double)tb.numer / (double)tb.denom;
+        }
+    });
+
+    NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
+    int estimated = proc_listallpids(NULL, 0);
+    if (estimated <= 0) return results;
+
+    int capacity = estimated + 64;
+    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * (size_t)capacity);
+    if (!pids) return results;
+
+    int count = proc_listallpids(pids, (int)(sizeof(pid_t) * (size_t)capacity));
+    if (count <= 0) {
+        free(pids);
+        return results;
+    }
+
+    for (int i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 0) continue;
+
+        struct proc_taskallinfo info;
+        int ret = proc_pidinfo(pid, PROC_PIDTASKALLINFO, 0, &info, (int)sizeof(info));
+        if (ret != (int)sizeof(info)) continue;
+
+        const char *rawName = info.pbsd.pbi_name[0] ? info.pbsd.pbi_name : info.pbsd.pbi_comm;
+        if (!rawName || rawName[0] == '\0') continue;
+
+        NSString *name = [NSString stringWithUTF8String:rawName];
+        if (!name || name.length == 0) continue;
+
+        uint64_t rss = info.ptinfo.pti_resident_size;
+        uint64_t totalTicks = info.ptinfo.pti_total_user + info.ptinfo.pti_total_system;
+        uint64_t cpuNs = (uint64_t)((double)totalTicks * machToNs);
+
+        [results addObject:@{
+            @"pid": @(pid),
+            @"name": name,
+            @"rss": @(rss),
+            @"cpuNs": @(cpuNs)
+        }];
+    }
+
+    free(pids);
+    return results;
 }

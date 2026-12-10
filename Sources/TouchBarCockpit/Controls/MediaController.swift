@@ -51,6 +51,7 @@ final class MediaController {
     private var cachedArtworkImage: NSImage? = nil
     private var artworkFetchInFlightKey: String? = nil
     private var appIconCache: [String: NSImage] = [:]
+    private var compiledScriptCache: [String: NSAppleScript] = [:]
 
     // Called on main thread whenever live playback state or async artwork updates
     var onStateUpdated: ((NowPlayingState) -> Void)?
@@ -890,8 +891,22 @@ final class MediaController {
         return NSImage(cgImage: scaled, size: NSSize(width: 26, height: 26))
     }
 
-    private func runInProcessAppleScript(_ source: String) -> String? {
+    private func cachedAppleScript(_ source: String) -> NSAppleScript? {
+        if let hit = compiledScriptCache[source] {
+            return hit
+        }
         guard let script = NSAppleScript(source: source) else { return nil }
+        var compileErr: NSDictionary?
+        script.compileAndReturnError(&compileErr)
+        if compiledScriptCache.count >= 24 {
+            compiledScriptCache.removeAll(keepingCapacity: true)
+        }
+        compiledScriptCache[source] = script
+        return script
+    }
+
+    private func runInProcessAppleScript(_ source: String) -> String? {
+        guard let script = cachedAppleScript(source) else { return nil }
         var err: NSDictionary?
         let result = script.executeAndReturnError(&err)
         guard err == nil else { return nil }
@@ -900,7 +915,7 @@ final class MediaController {
 
     /// Executes a void AppleScript command (e.g. playpause / next track) where stringValue is nil on success.
     private func runAppleScriptCommand(_ source: String) -> Bool {
-        guard let script = NSAppleScript(source: source) else { return false }
+        guard let script = cachedAppleScript(source) else { return false }
         var err: NSDictionary?
         script.executeAndReturnError(&err)
         return err == nil

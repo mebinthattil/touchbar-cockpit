@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let remoteAlertServer = RemoteAlertSocketServer()
 
     private var metrics = SystemMetrics()
+    private let telemetryQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.telemetry", qos: .utility)
+    private var isSamplingTelemetry: Bool = false
     private var telemetryTimer: Timer?
     private var fnFallbackPollTimer: Timer?
     private var globalFlagsMonitor: Any?
@@ -92,109 +94,135 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         touchBarController.dismiss()
     }
 
-    // MARK: - Telemetry Sampling
+    // MARK: - Telemetry Sampling (offloaded to .utility background queue to keep main thread 100% silky for 60 FPS UI)
     private func sampleMetrics(includeSlowSensors: Bool) {
-        let cpu = cpuSampler.sample()
-        let mem = memorySampler.sample()
-        let pwr = powerSampler.sample()
-        let net = networkSampler.sample()
+        let keepAwake = KeepAwakeManager.shared.isActive
+        let currentTick = tickCount
+        let paused = isPaused
+        let asleep = isScreenAsleep
+        let inspectorOpen = touchBarController.cockpitView.isAgentInspectorOpen
+        let waveformVisible = touchBarController.cockpitView.isWaveformVisible
+        let needsUnivSignal = touchBarController.cockpitView.needsUniversalAudioSignal
 
-        metrics.cpuTotal = cpu.total
-        metrics.cpuUser = cpu.user
-        metrics.cpuSystem = cpu.system
-        metrics.loadAvg1m = cpu.loadAvg1m
-        metrics.coreLoads = cpu.perCore
-        metrics.cpuHistory.append(cpu.total)
-        if metrics.cpuHistory.count > 48 {
-            metrics.cpuHistory.removeFirst(metrics.cpuHistory.count - 48)
-        }
+        audioSpectrumTap.setVisibility(waveformVisible: waveformVisible, needsUniversalSignal: needsUnivSignal)
 
-        metrics.memUsedGB = mem.usedGB
-        metrics.memTotalGB = mem.totalGB
-        metrics.memAppGB = mem.appGB
-        metrics.memWiredGB = mem.wiredGB
-        metrics.memCompressedGB = mem.compressedGB
-        metrics.memCachedGB = mem.cachedGB
-        metrics.memActiveFrac = mem.activeFrac
-        metrics.memWiredFrac = mem.wiredFrac
-        metrics.memCompressedFrac = mem.compressedFrac
-        metrics.swapUsedGB = mem.swapUsedGB
-        metrics.swapTotalGB = mem.swapTotalGB
-        let memPct = mem.totalGB > 0 ? min(100.0, max(0.0, (mem.usedGB / mem.totalGB) * 100.0)) : 0
-        metrics.memHistory.append(memPct)
-        if metrics.memHistory.count > 48 {
-            metrics.memHistory.removeFirst(metrics.memHistory.count - 48)
-        }
-
-        metrics.powerWatts = pwr.systemDrawWatts
-        metrics.chargerInWatts = pwr.chargerInWatts
-        metrics.batteryNetWatts = pwr.batteryNetWatts
-        metrics.adapterMaxWatts = pwr.adapterMaxWatts
-        metrics.batteryPercent = pwr.batteryPercent
-        metrics.batteryHealthPct = pwr.batteryHealthPct
-        metrics.batteryCycleCount = pwr.batteryCycleCount
-        metrics.batteryTempC = pwr.batteryTempC
-        metrics.batteryVoltageV = pwr.batteryVoltageV
-        metrics.isPluggedIn = pwr.isPluggedIn
-        metrics.isCharging = pwr.isCharging
-        metrics.minutesRemaining = pwr.minutesRemaining
-        metrics.powerHistory.append(pwr.systemDrawWatts)
-        metrics.chargerInHistory.append(pwr.chargerInWatts)
-        if metrics.powerHistory.count > 48 {
-            metrics.powerHistory.removeFirst(metrics.powerHistory.count - 48)
-        }
-        if metrics.chargerInHistory.count > 48 {
-            metrics.chargerInHistory.removeFirst(metrics.chargerInHistory.count - 48)
-        }
-
-        metrics.netDownBps = net.downBps
-        metrics.netUpBps = net.upBps
-        metrics.netDownHistory.append(net.downBps)
-        metrics.netUpHistory.append(net.upBps)
-        if metrics.netDownHistory.count > 36 {
-            metrics.netDownHistory.removeFirst(metrics.netDownHistory.count - 36)
-        }
-        if metrics.netUpHistory.count > 36 {
-            metrics.netUpHistory.removeFirst(metrics.netUpHistory.count - 36)
-        }
-        metrics.primaryInterface = net.primaryInterface
-        metrics.localIPv4 = net.localIPv4
-        metrics.sessionDownBytes = net.sessionDownBytes
-        metrics.sessionUpBytes = net.sessionUpBytes
-        metrics.tailscaleActive = net.tailscaleActive
-        metrics.vpnActive = net.vpnActive
-        metrics.proxyActive = net.proxyActive
-
-        if includeSlowSensors {
-            let th = thermalSampler.sample()
-            metrics.socTempC = th.socTempC
-            metrics.socPeakTempC = th.socPeakTempC
-            metrics.pCoreTempC = th.pCoreTempC
-            metrics.eCoreTempC = th.eCoreTempC
-            metrics.socClusterTempC = th.socClusterTempC
-            metrics.fanAvailable = th.fanAvailable
-            metrics.fanRPM = th.fanRPM
-            metrics.fanMinRPM = th.fanMinRPM
-            metrics.fanMaxRPM = th.fanMaxRPM
-            metrics.thermalStateRaw = th.thermalStateRaw
-        }
-        if metrics.socTempC > 0 {
-            metrics.tempHistory.append(metrics.socTempC)
-            if metrics.tempHistory.count > 48 {
-                metrics.tempHistory.removeFirst(metrics.tempHistory.count - 48)
-            }
-        }
-
-        metrics.keepAwakeActive = KeepAwakeManager.shared.isActive
-        metrics.timestamp = Date()
-
-        touchBarController.update(metrics: metrics)
-        if !isPaused && !isScreenAsleep {
-            if tickCount % 2 == 0 || audioSpectrumTap.isAudioActive {
+        if !paused && !asleep {
+            if currentTick % 2 == 0 || audioSpectrumTap.isAudioActive {
                 audioSpectrumTap.checkOutputActivity()
             }
-            if tickCount % 2 == 0 {
-                agentMonitor.poll(forceStats: false, inspectorOpen: touchBarController.cockpitView.isAgentInspectorOpen)
+            if currentTick % 2 == 0 {
+                agentMonitor.poll(forceStats: false, inspectorOpen: inspectorOpen)
+            }
+        }
+
+        let baseMetrics = self.metrics
+        telemetryQueue.async { [weak self] in
+            guard let self = self, !self.isSamplingTelemetry else { return }
+            self.isSamplingTelemetry = true
+            defer { self.isSamplingTelemetry = false }
+
+            var m = baseMetrics
+            let cpu = self.cpuSampler.sample()
+            let mem = self.memorySampler.sample()
+            let pwr = self.powerSampler.sample()
+            let net = self.networkSampler.sample()
+
+            m.cpuTotal = cpu.total
+            m.cpuUser = cpu.user
+            m.cpuSystem = cpu.system
+            m.loadAvg1m = cpu.loadAvg1m
+            m.coreLoads = cpu.perCore
+            m.cpuHistory.append(cpu.total)
+            if m.cpuHistory.count > 48 {
+                m.cpuHistory.removeFirst(m.cpuHistory.count - 48)
+            }
+
+            m.memUsedGB = mem.usedGB
+            m.memTotalGB = mem.totalGB
+            m.memAppGB = mem.appGB
+            m.memWiredGB = mem.wiredGB
+            m.memCompressedGB = mem.compressedGB
+            m.memCachedGB = mem.cachedGB
+            m.memActiveFrac = mem.activeFrac
+            m.memWiredFrac = mem.wiredFrac
+            m.memCompressedFrac = mem.compressedFrac
+            m.swapUsedGB = mem.swapUsedGB
+            m.swapTotalGB = mem.swapTotalGB
+            let memPct = mem.totalGB > 0 ? min(100.0, max(0.0, (mem.usedGB / mem.totalGB) * 100.0)) : 0
+            m.memHistory.append(memPct)
+            if m.memHistory.count > 48 {
+                m.memHistory.removeFirst(m.memHistory.count - 48)
+            }
+
+            m.powerWatts = pwr.systemDrawWatts
+            m.chargerInWatts = pwr.chargerInWatts
+            m.batteryNetWatts = pwr.batteryNetWatts
+            m.adapterMaxWatts = pwr.adapterMaxWatts
+            m.batteryPercent = pwr.batteryPercent
+            m.batteryHealthPct = pwr.batteryHealthPct
+            m.batteryCycleCount = pwr.batteryCycleCount
+            m.batteryTempC = pwr.batteryTempC
+            m.batteryVoltageV = pwr.batteryVoltageV
+            m.isPluggedIn = pwr.isPluggedIn
+            m.isCharging = pwr.isCharging
+            m.minutesRemaining = pwr.minutesRemaining
+            m.powerHistory.append(pwr.systemDrawWatts)
+            m.chargerInHistory.append(pwr.chargerInWatts)
+            if m.powerHistory.count > 48 {
+                m.powerHistory.removeFirst(m.powerHistory.count - 48)
+            }
+            if m.chargerInHistory.count > 48 {
+                m.chargerInHistory.removeFirst(m.chargerInHistory.count - 48)
+            }
+
+            m.netDownBps = net.downBps
+            m.netUpBps = net.upBps
+            m.netDownHistory.append(net.downBps)
+            m.netUpHistory.append(net.upBps)
+            if m.netDownHistory.count > 36 {
+                m.netDownHistory.removeFirst(m.netDownHistory.count - 36)
+            }
+            if m.netUpHistory.count > 36 {
+                m.netUpHistory.removeFirst(m.netUpHistory.count - 36)
+            }
+            m.primaryInterface = net.primaryInterface
+            m.localIPv4 = net.localIPv4
+            m.sessionDownBytes = net.sessionDownBytes
+            m.sessionUpBytes = net.sessionUpBytes
+            m.tailscaleActive = net.tailscaleActive
+            m.vpnActive = net.vpnActive
+            m.proxyActive = net.proxyActive
+
+            if includeSlowSensors {
+                let th = self.thermalSampler.sample()
+                m.socTempC = th.socTempC
+                m.socPeakTempC = th.socPeakTempC
+                m.pCoreTempC = th.pCoreTempC
+                m.eCoreTempC = th.eCoreTempC
+                m.socClusterTempC = th.socClusterTempC
+                m.fanAvailable = th.fanAvailable
+                m.fanRPM = th.fanRPM
+                m.fanMinRPM = th.fanMinRPM
+                m.fanMaxRPM = th.fanMaxRPM
+                m.thermalStateRaw = th.thermalStateRaw
+            }
+            if m.socTempC > 0 {
+                m.tempHistory.append(m.socTempC)
+                if m.tempHistory.count > 48 {
+                    m.tempHistory.removeFirst(m.tempHistory.count - 48)
+                }
+            }
+
+            m.keepAwakeActive = keepAwake
+            m.timestamp = Date()
+
+            let snapshot = m
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
+                var latest = snapshot
+                latest.keepAwakeActive = KeepAwakeManager.shared.isActive
+                self.metrics = latest
+                self.touchBarController.update(metrics: latest)
             }
         }
     }
@@ -367,6 +395,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func handleAppActivated(_ notification: Notification) {
+        if fnFallbackPollTimer != nil {
+            updateFnFallbackPolling()
+        }
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
         if Self.isTerminalApp(app) {
             touchBarController.clearWaitingAgent()

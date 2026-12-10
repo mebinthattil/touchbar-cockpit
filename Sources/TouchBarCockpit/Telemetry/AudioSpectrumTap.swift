@@ -55,6 +55,8 @@ final class AudioSpectrumTap {
     private var lastSoundTime: CFAbsoluteTime = 0
     private(set) var isAudioActive: Bool = false
     private var isTimerInFastMode: Bool = false
+    private var isWaveformVisible: Bool = true
+    private var needsUniversalSignal: Bool = false
     private var uiTimer: Timer?
 
     // Silent-holder suppression: if an app (e.g. a paused browser tab) holds an open silent
@@ -313,6 +315,20 @@ final class AudioSpectrumTap {
         uiTimer = timer
     }
 
+    /// Gates 15 FPS FFT math when the Dynamic Island waveform is obscured by an Inspector or native Media Overlay.
+    func setVisibility(waveformVisible: Bool, needsUniversalSignal: Bool) {
+        let wasVisible = self.isWaveformVisible
+        self.isWaveformVisible = waveformVisible
+        self.needsUniversalSignal = needsUniversalSignal
+        if isTapRunning {
+            if waveformVisible && !wasVisible && isAudioActive {
+                setUITimerCadence(fast: true)
+            } else if !waveformVisible && isTimerInFastMode {
+                setUITimerCadence(fast: false)
+            }
+        }
+    }
+
     private func analyzeFrame() {
         guard isTapRunning, let setup = fftSetup else { return }
 
@@ -333,8 +349,10 @@ final class AudioSpectrumTap {
         let hasSignal = rms > 0.0016
         if hasSignal {
             lastSoundTime = now
-            if !isTimerInFastMode {
+            if isWaveformVisible && !isTimerInFastMode {
                 setUITimerCadence(fast: true)
+            } else if !isWaveformVisible && isTimerInFastMode {
+                setUITimerCadence(fast: false)
             }
         }
 
@@ -366,7 +384,16 @@ final class AudioSpectrumTap {
             return
         }
 
+        let becameActive = !isAudioActive
         isAudioActive = true
+
+        // Skip 512-pt Hann + vDSP FFT + band smoothing completely when the waveform is hidden behind an overlay/inspector!
+        if !isWaveformVisible {
+            if becameActive && needsUniversalSignal {
+                onUpdate?(smoothedBands, true)
+            }
+            return
+        }
 
         // 3. Apply Hann window & run 512-point real FFT via Apple Accelerate (vDSP)
         vDSP_vmul(timeSamples, 1, window, 1, &timeSamples, 1, vDSP_Length(n))

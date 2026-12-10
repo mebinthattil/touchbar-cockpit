@@ -158,7 +158,47 @@ final class CockpitView: NSView {
     ]
 
     private var tintedSymbolCache: [String: NSImage] = [:]
+    private var truncateCache: [String: String] = [:]
     private static var fontCache: [String: NSFont] = [:]
+    private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let wordSweepGradient: CGGradient? = {
+        let opaque = NSColor.white.withAlphaComponent(1.0).cgColor
+        let clear = NSColor.white.withAlphaComponent(0.0).cgColor
+        return CGGradient(colorsSpace: rgbColorSpace, colors: [opaque, clear] as CFArray, locations: [0, 1])
+    }()
+    private static let lyricsPillBgColor = NSColor(calibratedWhite: 0.085, alpha: 1.0)
+    private static let pillFadeRightGrad: CGGradient? = {
+        let clear = lyricsPillBgColor.withAlphaComponent(0.0).cgColor
+        let solid = lyricsPillBgColor.cgColor
+        return CGGradient(colorsSpace: rgbColorSpace, colors: [clear, solid] as CFArray, locations: [0, 1])
+    }()
+    private static let pillFadeLeftGrad: CGGradient? = {
+        let clear = lyricsPillBgColor.withAlphaComponent(0.0).cgColor
+        let solid = lyricsPillBgColor.cgColor
+        return CGGradient(colorsSpace: rgbColorSpace, colors: [solid, clear] as CFArray, locations: [0, 1])
+    }()
+    private static let blackFadeRightGrad: CGGradient? = {
+        let clear = NSColor.black.withAlphaComponent(0.0).cgColor
+        let solid = NSColor.black.cgColor
+        return CGGradient(colorsSpace: rgbColorSpace, colors: [clear, solid] as CFArray, locations: [0, 1])
+    }()
+    private static let blackFadeLeftGrad: CGGradient? = {
+        let clear = NSColor.black.withAlphaComponent(0.0).cgColor
+        let solid = NSColor.black.cgColor
+        return CGGradient(colorsSpace: rgbColorSpace, colors: [solid, clear] as CFArray, locations: [0, 1])
+    }()
+
+    /// True only when the Dynamic Island waveform in the right Clock slot is actually visible on screen.
+    var isWaveformVisible: Bool {
+        if case .none = activeHUD { return true }
+        return false
+    }
+
+    /// True when Media Overlay is showing a browser/universal player whose Play/Pause icon tracks live audio RMS.
+    var needsUniversalAudioSignal: Bool {
+        if case .media = activeHUD, mediaState.source == .universal { return true }
+        return false
+    }
 
     private static func cachedFont(size: CGFloat, weight: NSFont.Weight, mono: Bool) -> NSFont {
         let key = "\(size)|\(weight.rawValue)|\(mono ? 1 : 0)"
@@ -275,8 +315,11 @@ final class CockpitView: NSView {
                 self?.numericRollTimer = nil
                 return
             }
-            if let dirty = self.numericRoller.activeDirtyRect() {
-                self.setNeedsDisplay(dirty)
+            let rects = self.numericRoller.activeDirtyRects()
+            if !rects.isEmpty {
+                for r in rects {
+                    self.setNeedsDisplay(r)
+                }
             } else {
                 t.invalidate()
                 self.numericRollTimer = nil
@@ -285,6 +328,15 @@ final class CockpitView: NSView {
         timer.tolerance = 0.002
         RunLoop.main.add(timer, forMode: .common)
         numericRollTimer = timer
+    }
+
+    /// Checks AppKit's exact disjoint dirty-rect list (so CPU + Clock rolling together never wakes up RAM/Thermal/Network!).
+    @inline(__always)
+    private func regionNeedsDraw(_ rect: NSRect, dirtyRect: NSRect) -> Bool {
+        if previewTimeOverride != nil {
+            return dirtyRect.intersects(rect)
+        }
+        return needsToDraw(rect)
     }
 
     private func stopNumericRollBurst() {
@@ -725,8 +777,12 @@ final class CockpitView: NSView {
 
         mediaTickTimer?.invalidate()
         mediaTickInterval = interval
-        let metadataRefreshEvery = wordAnim ? 60 : ((metaMarquee || lineMarquee) ? 30 : (hasLyrics ? 7 : 2)) // ~1s metadata sync
-        let fullRedrawEvery = wordAnim ? 30 : ((metaMarquee || lineMarquee) ? 15 : (hasLyrics ? 3 : 1))      // ~2x/sec elapsed & scrubber
+        // Spotify & Apple Music push track/play/pause live via DistributedNotificationCenter;
+        // only poll every ~3s for external desktop-app seeks (1s for universal/VLC players).
+        let isPushPlayer = (mediaState.source == .spotify || mediaState.source == .music)
+        let pollMultiplier = isPushPlayer ? 3 : 1
+        let metadataRefreshEvery = (wordAnim ? 60 : ((metaMarquee || lineMarquee) ? 30 : (hasLyrics ? 7 : 2))) * pollMultiplier
+        let scrubberRedrawEvery = wordAnim ? 30 : ((metaMarquee || lineMarquee) ? 15 : (hasLyrics ? 3 : 1)) // ~2x/sec scrubber progress
         let tick = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             guard let self = self, case .media = self.activeHUD else { return }
             if self.isScrubbingMedia { return }
@@ -757,35 +813,20 @@ final class CockpitView: NSView {
                 self.lastRenderedMediaSecond = curElapsedSec
             }
 
-            if self.mediaMarqueeTickCount % fullRedrawEvery == 0 {
-                self.needsDisplay = true
-            } else if wordAnim || metaMarquee || lineMarquee {
-                let r = self.mediaOverlayRects(for: self.bounds)
-                var dirty = NSRect.zero
-                if metaMarquee && (!wordAnim || self.mediaMarqueeTickCount % 2 == 0) {
-                    dirty = dirty.isEmpty ? r.meta : dirty.union(r.meta)
-                }
-                if (lineMarquee || wordAnim) && r.lyrics.width > 0 {
-                    dirty = dirty.isEmpty ? r.lyrics : dirty.union(r.lyrics)
-                }
-                if secondTicked {
-                    dirty = dirty.isEmpty ? r.scrubberHit : dirty.union(r.scrubberHit)
-                }
-                if !dirty.isEmpty {
-                    self.setNeedsDisplay(dirty)
-                }
-            } else if lyricChanged || secondTicked {
-                let r = self.mediaOverlayRects(for: self.bounds)
-                var dirty = NSRect.zero
-                if lyricChanged && r.lyrics.width > 0 {
-                    dirty = r.lyrics
-                }
-                if secondTicked {
-                    dirty = dirty.isEmpty ? r.scrubberHit : dirty.union(r.scrubberHit)
-                }
-                if !dirty.isEmpty {
-                    self.setNeedsDisplay(dirty)
-                }
+            let r = self.mediaOverlayRects(for: self.bounds)
+            var dirty = NSRect.zero
+            let scrubberDue = (self.mediaMarqueeTickCount % scrubberRedrawEvery == 0) || secondTicked
+            if scrubberDue {
+                dirty = dirty.isEmpty ? r.scrubberHit : dirty.union(r.scrubberHit)
+            }
+            if metaMarquee && (!wordAnim || self.mediaMarqueeTickCount % 2 == 0) {
+                dirty = dirty.isEmpty ? r.meta : dirty.union(r.meta)
+            }
+            if ((lineMarquee || wordAnim) || lyricChanged) && r.lyrics.width > 0 {
+                dirty = dirty.isEmpty ? r.lyrics : dirty.union(r.lyrics)
+            }
+            if !dirty.isEmpty {
+                self.setNeedsDisplay(dirty)
             }
         }
         tick.tolerance = wordAnim ? 0.002 : ((metaMarquee || lineMarquee) ? 0.006 : (hasLyrics ? 0.03 : 0.08))
@@ -1724,11 +1765,11 @@ final class CockpitView: NSView {
             return
 
         case .inspector(let kind):
-            drawInspectorHUD(ctx: ctx, kind: kind)
+            drawInspectorHUD(ctx: ctx, kind: kind, dirtyRect: dirtyRect)
             return
 
         case .media:
-            drawMediaOverlay(ctx: ctx)
+            drawMediaOverlay(ctx: ctx, dirtyRect: dirtyRect)
             return
 
         case .agentFlash(let agent, let startTime):
@@ -1739,30 +1780,30 @@ final class CockpitView: NSView {
             break
         }
 
-        // Draw 6-Panel Info-Dense Cockpit (skip panels outside dirtyRect for ultra-low 20 FPS waveform CPU)
+        // Draw 6-Panel Info-Dense Cockpit (uses exact disjoint needsToDraw rects so rolling CPU + Clock skips RAM/Thermal/Network!)
         let rects = panelRects(for: bounds)
 
-        if dirtyRect.intersects(rects.cpu) {
-            drawCPUPanel(ctx: ctx, rect: rects.cpu)
+        if regionNeedsDraw(rects.cpu, dirtyRect: dirtyRect) {
+            drawCPUPanel(ctx: ctx, rect: rects.cpu, dirtyRect: dirtyRect)
             drawDivider(ctx: ctx, x: rects.cpu.maxX, height: bounds.height)
         }
-        if dirtyRect.intersects(rects.ram) {
-            drawRAMPanel(ctx: ctx, rect: rects.ram)
+        if regionNeedsDraw(rects.ram, dirtyRect: dirtyRect) {
+            drawRAMPanel(ctx: ctx, rect: rects.ram, dirtyRect: dirtyRect)
             drawDivider(ctx: ctx, x: rects.ram.maxX, height: bounds.height)
         }
-        if dirtyRect.intersects(rects.thermal) {
-            drawThermalPanel(ctx: ctx, rect: rects.thermal)
+        if regionNeedsDraw(rects.thermal, dirtyRect: dirtyRect) {
+            drawThermalPanel(ctx: ctx, rect: rects.thermal, dirtyRect: dirtyRect)
             drawDivider(ctx: ctx, x: rects.thermal.maxX, height: bounds.height)
         }
-        if dirtyRect.intersects(rects.power) {
-            drawPowerPanel(ctx: ctx, rect: rects.power)
+        if regionNeedsDraw(rects.power, dirtyRect: dirtyRect) {
+            drawPowerPanel(ctx: ctx, rect: rects.power, dirtyRect: dirtyRect)
             drawDivider(ctx: ctx, x: rects.power.maxX, height: bounds.height)
         }
-        if dirtyRect.intersects(rects.network) {
+        if regionNeedsDraw(rects.network, dirtyRect: dirtyRect) {
             drawNetworkPanel(ctx: ctx, rect: rects.network)
             drawDivider(ctx: ctx, x: rects.network.maxX, height: bounds.height)
         }
-        if dirtyRect.intersects(rects.clock) {
+        if regionNeedsDraw(rects.clock, dirtyRect: dirtyRect) {
             drawClockPanel(ctx: ctx, rect: rects.clock)
         }
     }
@@ -1776,7 +1817,7 @@ final class CockpitView: NSView {
     }
 
     // MARK: - Panel 1: CPU Sparkline + 8 Per-Core P/E Bars
-    private func drawCPUPanel(ctx: CGContext, rect: NSRect) {
+    private func drawCPUPanel(ctx: CGContext, rect: NSRect, dirtyRect: NSRect) {
         let padX: CGFloat = 7
         let innerW = rect.width - padX * 2
 
@@ -1797,39 +1838,44 @@ final class CockpitView: NSView {
         let coreCount = max(1, metrics.coreLoads.count)
         let coreAreaW: CGFloat = min(56, CGFloat(coreCount) * 6.5)
         let coreStartX = rect.maxX - padX - coreAreaW
-        let barW: CGFloat = max(2.5, (coreAreaW - CGFloat(coreCount - 1) * 2.0) / CGFloat(coreCount))
-        let maxBarH: CGFloat = 22
+        let coreBounds = NSRect(x: coreStartX, y: 4, width: coreAreaW, height: 22)
+        if regionNeedsDraw(coreBounds, dirtyRect: dirtyRect) {
+            let barW: CGFloat = max(2.5, (coreAreaW - CGFloat(coreCount - 1) * 2.0) / CGFloat(coreCount))
+            let maxBarH: CGFloat = 22
 
-        for (idx, load) in metrics.coreLoads.enumerated() {
-            let bx = coreStartX + CGFloat(idx) * (barW + 2.0)
-            let frac = CGFloat(min(1.0, max(0.06, load / 100.0)))
-            let isPCore = idx >= metrics.eCoreCount
+            for (idx, load) in metrics.coreLoads.enumerated() {
+                let bx = coreStartX + CGFloat(idx) * (barW + 2.0)
+                let frac = CGFloat(min(1.0, max(0.06, load / 100.0)))
+                let isPCore = idx >= metrics.eCoreCount
 
-            // Track
-            ctx.setFillColor(NSColor(calibratedWhite: 0.13, alpha: 1.0).cgColor)
-            ctx.fill(CGRect(x: bx, y: 4, width: barW, height: maxBarH))
+                // Track
+                ctx.setFillColor(NSColor(calibratedWhite: 0.13, alpha: 1.0).cgColor)
+                ctx.fill(CGRect(x: bx, y: 4, width: barW, height: maxBarH))
 
-            // Fill
-            let barColor: NSColor
-            if load >= 85 {
-                barColor = NSColor(calibratedRed: 1.0, green: 0.32, blue: 0.32, alpha: 1.0)
-            } else if isPCore {
-                barColor = NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.22, alpha: 1.0)
-            } else {
-                barColor = NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 1.0)
+                // Fill
+                let barColor: NSColor
+                if load >= 85 {
+                    barColor = NSColor(calibratedRed: 1.0, green: 0.32, blue: 0.32, alpha: 1.0)
+                } else if isPCore {
+                    barColor = NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.22, alpha: 1.0)
+                } else {
+                    barColor = NSColor(calibratedRed: 0.22, green: 0.78, blue: 0.98, alpha: 1.0)
+                }
+                ctx.setFillColor(barColor.cgColor)
+                ctx.fill(CGRect(x: bx, y: 4, width: barW, height: maxBarH * frac))
             }
-            ctx.setFillColor(barColor.cgColor)
-            ctx.fill(CGRect(x: bx, y: 4, width: barW, height: maxBarH * frac))
         }
 
-        // Bottom-left: 48-sample rolling area sparkline
+        // Bottom-left: 48-sample rolling area sparkline (skip during top-row numeric roll bursts)
         let sparkW = max(30, innerW - coreAreaW - 8)
         let sparkRect = CGRect(x: rect.minX + padX, y: 3, width: sparkW, height: 12)
-        drawSparkline(ctx: ctx, values: metrics.cpuHistory, maxValue: 100.0, rect: sparkRect, strokeColor: cpuColor, fillAlpha: 0.26)
+        if regionNeedsDraw(sparkRect, dirtyRect: dirtyRect) {
+            drawSparkline(ctx: ctx, values: metrics.cpuHistory, maxValue: 100.0, rect: sparkRect, strokeColor: cpuColor, fillAlpha: 0.26)
+        }
     }
 
     // MARK: - Panel 2: Unified Memory & Swap
-    private func drawRAMPanel(ctx: CGContext, rect: NSRect) {
+    private func drawRAMPanel(ctx: CGContext, rect: NSRect, dirtyRect: NSRect) {
         let padX: CGFloat = 7
         let innerW = rect.width - padX * 2
 
@@ -1853,33 +1899,35 @@ final class CockpitView: NSView {
 
         // Segmented Memory Bar (Active / Wired / Compressed)
         let barRect = CGRect(x: rect.minX + padX, y: 5, width: innerW, height: 7)
-        let clipPath = CGPath(roundedRect: barRect, cornerWidth: 3, cornerHeight: 3, transform: nil)
-        ctx.saveGState()
-        ctx.addPath(clipPath)
-        ctx.clip()
+        if dirtyRect.intersects(barRect) {
+            let clipPath = CGPath(roundedRect: barRect, cornerWidth: 3, cornerHeight: 3, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(clipPath)
+            ctx.clip()
 
-        ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: 1.0).cgColor)
-        ctx.fill(barRect)
+            ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: 1.0).cgColor)
+            ctx.fill(barRect)
 
-        var sx = barRect.minX
-        let segs: [(CGFloat, NSColor)] = [
-            (CGFloat(metrics.memActiveFrac), NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)),
-            (CGFloat(metrics.memWiredFrac), NSColor(calibratedRed: 0.36, green: 0.62, blue: 0.98, alpha: 1.0)),
-            (CGFloat(metrics.memCompressedFrac), NSColor(calibratedRed: 0.98, green: 0.73, blue: 0.22, alpha: 1.0))
-        ]
-        for (frac, color) in segs {
-            let sw = max(0, barRect.width * frac)
-            if sw > 0.5 {
-                ctx.setFillColor(color.cgColor)
-                ctx.fill(CGRect(x: sx, y: barRect.minY, width: sw, height: barRect.height))
-                sx += sw
+            var sx = barRect.minX
+            let segs: [(CGFloat, NSColor)] = [
+                (CGFloat(metrics.memActiveFrac), NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)),
+                (CGFloat(metrics.memWiredFrac), NSColor(calibratedRed: 0.36, green: 0.62, blue: 0.98, alpha: 1.0)),
+                (CGFloat(metrics.memCompressedFrac), NSColor(calibratedRed: 0.98, green: 0.73, blue: 0.22, alpha: 1.0))
+            ]
+            for (frac, color) in segs {
+                let sw = max(0, barRect.width * frac)
+                if sw > 0.5 {
+                    ctx.setFillColor(color.cgColor)
+                    ctx.fill(CGRect(x: sx, y: barRect.minY, width: sw, height: barRect.height))
+                    sx += sw
+                }
             }
+            ctx.restoreGState()
         }
-        ctx.restoreGState()
     }
 
     // MARK: - Panel 3: M2 Thermal & Fan RPM (Splits 50/50 with Active Harness Logo/Mascot, or Amber Waiting Banner)
-    private func drawThermalPanel(ctx: CGContext, rect: NSRect) {
+    private func drawThermalPanel(ctx: CGContext, rect: NSRect, dirtyRect: NSRect) {
         if let agent = waitingAgentName {
             let pillRect = rect.insetBy(dx: 4, dy: 2.5)
             let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
@@ -1923,30 +1971,37 @@ final class CockpitView: NSView {
             let leftRect = NSRect(x: rect.minX, y: rect.minY, width: splitX - rect.minX, height: rect.height)
             let mascotRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
 
-            // Left Half: Compact M2 Temp + Fan RPM + Dual Micro-Bars
-            let padX: CGFloat = 6.0
-            let innerW = max(24, leftRect.width - padX * 2)
-            drawRollingNumeric(ctx: ctx, key: "home.temp", text: tempStr, anchorX: leftRect.minX + padX, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: tempColor)
+            // Left Half: Compact M2 Temp + Fan RPM + Dual Micro-Bars (skip if only right mascot slot is dirty!)
+            if dirtyRect.intersects(leftRect) {
+                let padX: CGFloat = 6.0
+                let innerW = max(24, leftRect.width - padX * 2)
+                drawRollingNumeric(ctx: ctx, key: "home.temp", text: tempStr, anchorX: leftRect.minX + padX, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: tempColor)
 
-            let compactFan: String
-            if !metrics.fanAvailable {
-                compactFan = "--"
-            } else if metrics.fanRPM < 100 {
-                compactFan = "0rpm"
-            } else {
-                compactFan = String(format: "%.1fk", metrics.fanRPM / 1000.0)
+                let compactFan: String
+                if !metrics.fanAvailable {
+                    compactFan = "--"
+                } else if metrics.fanRPM < 100 {
+                    compactFan = "0rpm"
+                } else {
+                    compactFan = String(format: "%.1fk", metrics.fanRPM / 1000.0)
+                }
+                drawTextRight(compactFan, rightX: leftRect.maxX - padX, y: 16.5, size: 8.5, weight: .medium, color: fanColor, mono: true)
+
+                let barsArea = NSRect(x: leftRect.minX + padX, y: 3.5, width: innerW, height: 9.0)
+                if dirtyRect.intersects(barsArea) {
+                    drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
+                    drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
+                }
             }
-            drawTextRight(compactFan, rightX: leftRect.maxX - padX, y: 16.5, size: 8.5, weight: .medium, color: fanColor, mono: true)
-
-            drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
-            drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
 
             drawDivider(ctx: ctx, x: splitX, height: rect.height)
 
             // Right Half: Official Static Logo (AGY / Codex) or Animated Clawd Mascot (Claude Code)
-            let actState = agentState.activeStats?.activityState ?? .idle
-            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
-            AgentMascotRenderer.drawMascot(ctx: ctx, in: mascotRect, harness: harness, state: actState, time: now)
+            if dirtyRect.intersects(mascotRect) {
+                let actState = agentState.activeStats?.activityState ?? .idle
+                let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+                AgentMascotRenderer.drawMascot(ctx: ctx, in: mascotRect, harness: harness, state: actState, time: now)
+            }
             return
         }
 
@@ -1965,12 +2020,15 @@ final class CockpitView: NSView {
         drawTextRight(fanStr, rightX: rect.maxX - padX, y: 16.5, size: 9.5, weight: .medium, color: fanColor, mono: true)
 
         // Dual micro-bars: Top = Temp (30..100C), Bottom = Fan RPM %
-        drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
-        drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
+        let barsArea = NSRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 9.0)
+        if dirtyRect.intersects(barsArea) {
+            drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
+            drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
+        }
     }
 
     // MARK: - Panel 4: Live System Draw + Charger Power In + Battery (Always Full Width)
-    private func drawPowerPanel(ctx: CGContext, rect: NSRect) {
+    private func drawPowerPanel(ctx: CGContext, rect: NSRect, dirtyRect: NSRect) {
         let padX: CGFloat = 7
         let sysWatts = metrics.powerWatts
         let inWatts = metrics.chargerInWatts
@@ -2003,24 +2061,30 @@ final class CockpitView: NSView {
         }
 
         // Row 1: System Draw (SYS 14.4W) + Battery %
-        drawText("SYS", at: NSPoint(x: rect.minX + padX, y: 17), size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        drawRollingNumeric(ctx: ctx, key: "home.power.sys", text: String(format: "%.1fW", sysWatts), anchorX: rect.minX + padX + 24, y: 16, alignment: .left, size: 10, weight: .bold, color: sysColor)
-        drawRollingNumeric(ctx: ctx, key: "home.power.batt", text: "\(metrics.batteryPercent)%", anchorX: rect.maxX - padX, y: 16, alignment: .right, size: 9.5, weight: .semibold, color: battColor)
+        let row1Rect = NSRect(x: rect.minX, y: 15, width: rect.width, height: 15)
+        if regionNeedsDraw(row1Rect, dirtyRect: dirtyRect) {
+            drawText("SYS", at: NSPoint(x: rect.minX + padX, y: 17), size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
+            drawRollingNumeric(ctx: ctx, key: "home.power.sys", text: String(format: "%.1fW", sysWatts), anchorX: rect.minX + padX + 24, y: 16, alignment: .left, size: 10, weight: .bold, color: sysColor)
+            drawRollingNumeric(ctx: ctx, key: "home.power.batt", text: "\(metrics.batteryPercent)%", anchorX: rect.maxX - padX, y: 16, alignment: .right, size: 9.5, weight: .semibold, color: battColor)
+        }
 
         // Row 2: Charger Power In (⚡IN 38.2W) + Compact Battery Bar
-        let inTag = metrics.isPluggedIn ? "⚡IN" : "IN"
-        drawText(inTag, at: NSPoint(x: rect.minX + padX, y: 4.5), size: 8.5, weight: .semibold, color: metrics.isPluggedIn ? inColor.withAlphaComponent(0.85) : NSColor(calibratedWhite: 0.42, alpha: 1.0))
-        drawRollingNumeric(ctx: ctx, key: "home.power.in", text: String(format: "%.1fW", inWatts), anchorX: rect.minX + padX + 24, y: 3.5, alignment: .left, size: 10, weight: .bold, color: inColor)
+        let row2Rect = NSRect(x: rect.minX, y: 0, width: rect.width, height: 15)
+        if regionNeedsDraw(row2Rect, dirtyRect: dirtyRect) {
+            let inTag = metrics.isPluggedIn ? "⚡IN" : "IN"
+            drawText(inTag, at: NSPoint(x: rect.minX + padX, y: 4.5), size: 8.5, weight: .semibold, color: metrics.isPluggedIn ? inColor.withAlphaComponent(0.85) : NSColor(calibratedWhite: 0.42, alpha: 1.0))
+            drawRollingNumeric(ctx: ctx, key: "home.power.in", text: String(format: "%.1fW", inWatts), anchorX: rect.minX + padX + 24, y: 3.5, alignment: .left, size: 10, weight: .bold, color: inColor)
 
-        // Right-aligned mini battery bar (or time remaining on battery)
-        let barStart = rect.minX + padX + 68
-        let barAvailW = max(18, (rect.maxX - padX) - barStart)
-        if !metrics.isPluggedIn, let mins = metrics.minutesRemaining {
-            let rem = String(format: "%dh%02d", mins / 60, mins % 60)
-            drawTextRight(rem, rightX: rect.maxX - padX, y: 4.0, size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.55, alpha: 1.0), mono: true)
-        } else {
-            let battFrac = CGFloat(metrics.batteryPercent) / 100.0
-            drawRoundedBar(ctx: ctx, rect: CGRect(x: barStart, y: 6.0, width: barAvailW, height: 5.5), fraction: battFrac, fillColor: battColor)
+            // Right-aligned mini battery bar (or time remaining on battery)
+            let barStart = rect.minX + padX + 68
+            let barAvailW = max(18, (rect.maxX - padX) - barStart)
+            if !metrics.isPluggedIn, let mins = metrics.minutesRemaining {
+                let rem = String(format: "%dh%02d", mins / 60, mins % 60)
+                drawTextRight(rem, rightX: rect.maxX - padX, y: 4.0, size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.55, alpha: 1.0), mono: true)
+            } else {
+                let battFrac = CGFloat(metrics.batteryPercent) / 100.0
+                drawRoundedBar(ctx: ctx, rect: CGRect(x: barStart, y: 6.0, width: barAvailW, height: 5.5), fraction: battFrac, fillColor: battColor)
+            }
         }
     }
 
@@ -2181,7 +2245,7 @@ final class CockpitView: NSView {
     }
 
     // MARK: - Full-Width Expanded Live Telemetry Inspectors (1004x30pt)
-    private func drawInspectorHUD(ctx: CGContext, kind: InspectorKind) {
+    private func drawInspectorHUD(ctx: CGContext, kind: InspectorKind, dirtyRect: NSRect) {
         let h = bounds.height
         let isAgent = (kind == .agent)
         let badgeW: CGFloat = isAgent ? 82 : 56
@@ -2218,44 +2282,50 @@ final class CockpitView: NSView {
             accent = hKind.accentColor
         }
 
-        // Left Accent Pill Badge
-        let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
-        ctx.saveGState()
-        ctx.setFillColor(accent.withAlphaComponent(0.20).cgColor)
-        ctx.addPath(badgePath)
-        ctx.fillPath()
-        ctx.setStrokeColor(accent.withAlphaComponent(0.80).cgColor)
-        ctx.setLineWidth(0.9)
-        ctx.addPath(badgePath)
-        ctx.strokePath()
-        ctx.restoreGState()
+        // Left Accent Pill Badge (skip during partial dirtyRect bursts elsewhere)
+        if dirtyRect.intersects(badgeRect) {
+            let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(accent.withAlphaComponent(0.20).cgColor)
+            ctx.addPath(badgePath)
+            ctx.fillPath()
+            ctx.setStrokeColor(accent.withAlphaComponent(0.80).cgColor)
+            ctx.setLineWidth(0.9)
+            ctx.addPath(badgePath)
+            ctx.strokePath()
+            ctx.restoreGState()
 
-        if isAgent, let harness = agentState.activeHarness {
-            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
-            AgentMascotRenderer.drawMiniIcon(ctx: ctx, center: CGPoint(x: badgeRect.minX + 14.5, y: badgeRect.midY), harness: harness, time: now)
-            let multiCount = agentState.runningHarnesses.count
-            if multiCount > 1, let idx = agentState.runningHarnesses.firstIndex(of: harness) {
-                drawText(title, at: NSPoint(x: badgeRect.minX + 26, y: 12.0), size: 8.8, weight: .bold, color: accent)
-                drawText("\(idx + 1)/\(multiCount) ↻", at: NSPoint(x: badgeRect.minX + 26, y: 4.5), size: 7.0, weight: .semibold, color: NSColor(calibratedWhite: 0.65, alpha: 1.0), mono: true)
+            if isAgent, let harness = agentState.activeHarness {
+                let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+                AgentMascotRenderer.drawMiniIcon(ctx: ctx, center: CGPoint(x: badgeRect.minX + 14.5, y: badgeRect.midY), harness: harness, time: now)
+                let multiCount = agentState.runningHarnesses.count
+                if multiCount > 1, let idx = agentState.runningHarnesses.firstIndex(of: harness) {
+                    drawText(title, at: NSPoint(x: badgeRect.minX + 26, y: 12.0), size: 8.8, weight: .bold, color: accent)
+                    drawText("\(idx + 1)/\(multiCount) ↻", at: NSPoint(x: badgeRect.minX + 26, y: 4.5), size: 7.0, weight: .semibold, color: NSColor(calibratedWhite: 0.65, alpha: 1.0), mono: true)
+                } else {
+                    drawText(title, at: NSPoint(x: badgeRect.minX + 27, y: 9.0), size: 9.5, weight: .bold, color: accent)
+                }
             } else {
-                drawText(title, at: NSPoint(x: badgeRect.minX + 27, y: 9.0), size: 9.5, weight: .bold, color: accent)
+                drawTextCentered(title, centerX: badgeRect.midX, y: 9.0, size: 9.5, weight: .bold, color: accent)
             }
-        } else {
-            drawTextCentered(title, centerX: badgeRect.midX, y: 9.0, size: 9.5, weight: .bold, color: accent)
         }
 
         // Right Compact Close Button
-        drawMediaButton(ctx: ctx, rect: closeRect, symbol: "xmark", pressed: false, accent: nil)
+        if dirtyRect.intersects(closeRect) {
+            drawMediaButton(ctx: ctx, rect: closeRect, symbol: "xmark", pressed: false, accent: nil)
+        }
+
+        guard dirtyRect.intersects(contentRect) else { return }
 
         switch kind {
         case .cpu:
-            drawCPUInspector(ctx: ctx, rect: contentRect, accent: accent)
+            drawCPUInspector(ctx: ctx, rect: contentRect, accent: accent, dirtyRect: dirtyRect)
         case .ram:
-            drawRAMInspector(ctx: ctx, rect: contentRect, accent: accent)
+            drawRAMInspector(ctx: ctx, rect: contentRect, accent: accent, dirtyRect: dirtyRect)
         case .thermal:
-            drawThermalInspector(ctx: ctx, rect: contentRect, accent: accent)
+            drawThermalInspector(ctx: ctx, rect: contentRect, accent: accent, dirtyRect: dirtyRect)
         case .power:
-            drawPowerInspector(ctx: ctx, rect: contentRect, accent: accent)
+            drawPowerInspector(ctx: ctx, rect: contentRect, accent: accent, dirtyRect: dirtyRect)
         case .network:
             drawNetworkInspector(ctx: ctx, rect: contentRect, accent: accent)
         case .agent:
@@ -2404,7 +2474,7 @@ final class CockpitView: NSView {
     }
 
     // MARK: - 1. CPU Expanded Inspector (Total/Usr/Sys + 48s Graph + Per-Core E/P Grid + Top 3)
-    private func drawCPUInspector(ctx: CGContext, rect: NSRect, accent: NSColor) {
+    private func drawCPUInspector(ctx: CGContext, rect: NSRect, accent: NSColor, dirtyRect: NSRect) {
         let w = rect.width
         let x0 = rect.minX
         let cyan = NSColor(calibratedRed: 0.24, green: 0.82, blue: 0.98, alpha: 1.0)
@@ -2417,93 +2487,100 @@ final class CockpitView: NSView {
 
         // Zone 1: Overall Load + User/Sys Split + 1m Load Avg
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
-        drawRollingNumeric(ctx: ctx, key: "inspector.cpu", text: String(format: "%.0f%%", metrics.cpuTotal), anchorX: z1.minX, y: 15.5, alignment: .left, size: 12, weight: .bold, color: accent)
-        let usrSys = String(format: "U%.0f S%.0f", metrics.cpuUser, metrics.cpuSystem)
-        drawTextRight(usrSys, rightX: z1.maxX, y: 17.0, size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.72, alpha: 1.0), mono: true)
+        if dirtyRect.intersects(NSRect(x: x0, y: 0, width: z1W, height: rect.height)) {
+            drawRollingNumeric(ctx: ctx, key: "inspector.cpu", text: String(format: "%.0f%%", metrics.cpuTotal), anchorX: z1.minX, y: 15.5, alignment: .left, size: 12, weight: .bold, color: accent)
+            let usrSys = String(format: "U%.0f S%.0f", metrics.cpuUser, metrics.cpuSystem)
+            drawTextRight(usrSys, rightX: z1.maxX, y: 17.0, size: 8.5, weight: .semibold, color: NSColor(calibratedWhite: 0.72, alpha: 1.0), mono: true)
 
-        // Stacked User (cyan) + System (orange) bar + 1m Load Avg
-        let barW = max(44, z1.width - 54)
-        let barRect = CGRect(x: z1.minX, y: 6.0, width: barW, height: 5.5)
-        let barPath = CGPath(roundedRect: barRect, cornerWidth: 2.75, cornerHeight: 2.75, transform: nil)
-        ctx.saveGState()
-        ctx.addPath(barPath)
-        ctx.clip()
-        ctx.setFillColor(NSColor(calibratedWhite: 0.16, alpha: 1.0).cgColor)
-        ctx.fill(barRect)
-        let uFrac = CGFloat(min(1.0, max(0.0, metrics.cpuUser / 100.0)))
-        let sFrac = CGFloat(min(1.0 - uFrac, max(0.0, metrics.cpuSystem / 100.0)))
-        ctx.setFillColor(cyan.cgColor)
-        ctx.fill(CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width * uFrac, height: barRect.height))
-        ctx.setFillColor(orange.cgColor)
-        ctx.fill(CGRect(x: barRect.minX + barRect.width * uFrac, y: barRect.minY, width: barRect.width * sFrac, height: barRect.height))
-        ctx.restoreGState()
-
-        drawTextRight(String(format: "LD %.2f", metrics.loadAvg1m), rightX: z1.maxX, y: 4.0, size: 8.2, weight: .medium, color: NSColor(calibratedWhite: 0.56, alpha: 1.0), mono: true)
-        drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
+            let barW = max(44, z1.width - 54)
+            let barRect = CGRect(x: z1.minX, y: 6.0, width: barW, height: 5.5)
+            if dirtyRect.intersects(NSRect(x: z1.minX, y: 0, width: z1.width, height: 14)) {
+                let barPath = CGPath(roundedRect: barRect, cornerWidth: 2.75, cornerHeight: 2.75, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(barPath)
+                ctx.clip()
+                ctx.setFillColor(NSColor(calibratedWhite: 0.16, alpha: 1.0).cgColor)
+                ctx.fill(barRect)
+                let uFrac = CGFloat(min(1.0, max(0.0, metrics.cpuUser / 100.0)))
+                let sFrac = CGFloat(min(1.0 - uFrac, max(0.0, metrics.cpuSystem / 100.0)))
+                ctx.setFillColor(cyan.cgColor)
+                ctx.fill(CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width * uFrac, height: barRect.height))
+                ctx.setFillColor(orange.cgColor)
+                ctx.fill(CGRect(x: barRect.minX + barRect.width * uFrac, y: barRect.minY, width: barRect.width * sFrac, height: barRect.height))
+                ctx.restoreGState()
+                drawTextRight(String(format: "LD %.2f", metrics.loadAvg1m), rightX: z1.maxX, y: 4.0, size: 8.2, weight: .medium, color: NSColor(calibratedWhite: 0.56, alpha: 1.0), mono: true)
+            }
+            drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
+        }
 
         // Zone 2: Expanded 48s CPU History Graph
         let z2 = CGRect(x: x0 + z1W + 4, y: 3, width: z2W - 10, height: rect.height - 6)
-        let peakCPU = metrics.cpuHistory.max() ?? metrics.cpuTotal
-        drawExpandedGraph(
-            ctx: ctx,
-            values: metrics.cpuHistory,
-            maxValue: 100.0,
-            rect: z2,
-            strokeColor: accent,
-            fillAlpha: 0.28,
-            guideFrac: 0.5,
-            leftTag: "48s",
-            rightTag: String(format: "PK %.0f%%", peakCPU)
-        )
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W, y: 0, width: z2W, height: rect.height)) {
+            let peakCPU = metrics.cpuHistory.max() ?? metrics.cpuTotal
+            drawExpandedGraph(
+                ctx: ctx,
+                values: metrics.cpuHistory,
+                maxValue: 100.0,
+                rect: z2,
+                strokeColor: accent,
+                fillAlpha: 0.28,
+                guideFrac: 0.5,
+                leftTag: "48s",
+                rightTag: String(format: "PK %.0f%%", peakCPU)
+            )
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
+        }
 
         // Zone 3: Per-Core Live E/P Breakdown Grid
         let z3 = NSRect(x: x0 + z1W + z2W + 5, y: 0, width: z3W - 12, height: rect.height)
-        let loads = metrics.coreLoads
-        let count = loads.count
-        if count > 0 {
-            let eCount = min(metrics.eCoreCount, count)
-            let hasClusterGap = (eCount > 0 && eCount < count)
-            let clusterGap: CGFloat = hasClusterGap ? 6.0 : 0.0
-            let colGap: CGFloat = count <= 10 ? 3.5 : 2.0
-            let totalGaps = CGFloat(max(0, count - 1)) * colGap + clusterGap
-            let colW = max(12, (z3.width - totalGaps) / CGFloat(count))
-            let showPctSign = colW >= 26
+        if dirtyRect.intersects(NSRect(x: x0 + z1W + z2W, y: 0, width: z3W, height: rect.height)) {
+            let loads = metrics.coreLoads
+            let count = loads.count
+            if count > 0 {
+                let eCount = min(metrics.eCoreCount, count)
+                let hasClusterGap = (eCount > 0 && eCount < count)
+                let clusterGap: CGFloat = hasClusterGap ? 6.0 : 0.0
+                let colGap: CGFloat = count <= 10 ? 3.5 : 2.0
+                let totalGaps = CGFloat(max(0, count - 1)) * colGap + clusterGap
+                let colW = max(12, (z3.width - totalGaps) / CGFloat(count))
+                let showPctSign = colW >= 26
 
-            var cx = z3.minX
-            for i in 0..<count {
-                if hasClusterGap && i == eCount {
-                    // Subtle hairline between E-cores and P-cores
-                    ctx.saveGState()
-                    ctx.setFillColor(NSColor(calibratedWhite: 0.22, alpha: 1.0).cgColor)
-                    ctx.fill(CGRect(x: cx + 1.0, y: 5, width: 1, height: rect.height - 10))
-                    ctx.restoreGState()
-                    cx += clusterGap
+                var cx = z3.minX
+                for i in 0..<count {
+                    if hasClusterGap && i == eCount {
+                        ctx.saveGState()
+                        ctx.setFillColor(NSColor(calibratedWhite: 0.22, alpha: 1.0).cgColor)
+                        ctx.fill(CGRect(x: cx + 1.0, y: 5, width: 1, height: rect.height - 10))
+                        ctx.restoreGState()
+                        cx += clusterGap
+                    }
+                    let load = loads[i]
+                    let isE = i < eCount
+                    let baseColor = isE ? cyan : orange
+                    let coreColor = load >= 85 ? NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.34, alpha: 1.0) : baseColor
+                    let pctStr = showPctSign ? String(format: "%.0f%%", load) : String(format: "%.0f", load)
+                    let labelStr = isE ? "E\(i + 1)" : "P\(i - eCount + 1)"
+
+                    drawTextCentered(pctStr, centerX: cx + colW / 2.0, y: 18.0, size: colW >= 24 ? 8.2 : 7.2, weight: .bold, color: coreColor, mono: true)
+                    drawRoundedBar(ctx: ctx, rect: CGRect(x: cx + 1, y: 11.5, width: max(8, colW - 2), height: 4.5), fraction: CGFloat(load / 100.0), fillColor: coreColor)
+                    drawTextCentered(labelStr, centerX: cx + colW / 2.0, y: 1.5, size: 7.2, weight: .semibold, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
+
+                    cx += colW + colGap
                 }
-                let load = loads[i]
-                let isE = i < eCount
-                let baseColor = isE ? cyan : orange
-                let coreColor = load >= 85 ? NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.34, alpha: 1.0) : baseColor
-                let pctStr = showPctSign ? String(format: "%.0f%%", load) : String(format: "%.0f", load)
-                let labelStr = isE ? "E\(i + 1)" : "P\(i - eCount + 1)"
-
-                drawTextCentered(pctStr, centerX: cx + colW / 2.0, y: 18.0, size: colW >= 24 ? 8.2 : 7.2, weight: .bold, color: coreColor, mono: true)
-                drawRoundedBar(ctx: ctx, rect: CGRect(x: cx + 1, y: 11.5, width: max(8, colW - 2), height: 4.5), fraction: CGFloat(load / 100.0), fillColor: coreColor)
-                drawTextCentered(labelStr, centerX: cx + colW / 2.0, y: 1.5, size: 7.2, weight: .semibold, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
-
-                cx += colW + colGap
             }
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
         }
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
 
         // Zone 4: Rightmost Top-3 CPU Processes
         let z4 = NSRect(x: x0 + z1W + z2W + z3W + 5, y: 0, width: max(80, z4W - 5), height: rect.height)
-        let rows = topCPUProcesses.map { (name: $0.name, value: String(format: "%.0f%%", $0.pct)) }
-        drawTopProcessColumn(ctx: ctx, rect: z4, rows: rows, accent: orange, emptyText: "No CPU procs")
+        if dirtyRect.intersects(z4) {
+            let rows = topCPUProcesses.map { (name: $0.name, value: String(format: "%.0f%%", $0.pct)) }
+            drawTopProcessColumn(ctx: ctx, rect: z4, rows: rows, accent: orange, emptyText: "No CPU procs")
+        }
     }
 
     // MARK: - 2. RAM Expanded Inspector (Used/Total + App/Wired/Comp/Cache/Swap + 48s Graph + Top 3)
-    private func drawRAMInspector(ctx: CGContext, rect: NSRect, accent: NSColor) {
+    private func drawRAMInspector(ctx: CGContext, rect: NSRect, accent: NSColor, dirtyRect: NSRect) {
         let w = rect.width
         let x0 = rect.minX
         let green = NSColor(calibratedRed: 0.20, green: 0.83, blue: 0.60, alpha: 1.0)
@@ -2517,84 +2594,95 @@ final class CockpitView: NSView {
         let z3W = floor(w * 0.265) // 48s History Graph
         let z4W = w - z1W - z2W - z3W // Top 3 RAM Processes
 
+        let pct = metrics.memTotalGB > 0 ? (metrics.memUsedGB / metrics.memTotalGB) * 100.0 : 0
+
         // Zone 1: Used / Total + 4-Segment Bar
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
-        let pct = metrics.memTotalGB > 0 ? (metrics.memUsedGB / metrics.memTotalGB) * 100.0 : 0
-        drawRollingNumeric(ctx: ctx, key: "inspector.ram.gb", text: String(format: "%.1f", metrics.memUsedGB), anchorX: z1.minX, y: 15.5, alignment: .left, size: 11.5, weight: .bold, color: green)
-        drawText(String(format: "/%.0fG", metrics.memTotalGB), at: NSPoint(x: z1.minX + 33, y: 16.5), size: 9.0, weight: .medium, color: NSColor(calibratedWhite: 0.54, alpha: 1.0), mono: true)
-        drawRollingNumeric(ctx: ctx, key: "inspector.ram.pct", text: String(format: "%.0f%%", pct), anchorX: z1.maxX, y: 16.0, alignment: .right, size: 10.0, weight: .bold, color: pct >= 85 ? coral : NSColor(calibratedWhite: 0.88, alpha: 1.0))
+        if dirtyRect.intersects(NSRect(x: x0, y: 0, width: z1W, height: rect.height)) {
+            drawRollingNumeric(ctx: ctx, key: "inspector.ram.gb", text: String(format: "%.1f", metrics.memUsedGB), anchorX: z1.minX, y: 15.5, alignment: .left, size: 11.5, weight: .bold, color: green)
+            drawText(String(format: "/%.0fG", metrics.memTotalGB), at: NSPoint(x: z1.minX + 33, y: 16.5), size: 9.0, weight: .medium, color: NSColor(calibratedWhite: 0.54, alpha: 1.0), mono: true)
+            drawRollingNumeric(ctx: ctx, key: "inspector.ram.pct", text: String(format: "%.0f%%", pct), anchorX: z1.maxX, y: 16.0, alignment: .right, size: 10.0, weight: .bold, color: pct >= 85 ? coral : NSColor(calibratedWhite: 0.88, alpha: 1.0))
 
-        let barRect = CGRect(x: z1.minX, y: 5.5, width: z1.width, height: 6.5)
-        let barPath = CGPath(roundedRect: barRect, cornerWidth: 3.25, cornerHeight: 3.25, transform: nil)
-        ctx.saveGState()
-        ctx.addPath(barPath)
-        ctx.clip()
-        ctx.setFillColor(NSColor(calibratedWhite: 0.15, alpha: 1.0).cgColor)
-        ctx.fill(barRect)
-        let cacheFrac = metrics.memTotalGB > 0 ? min(1.0, metrics.memCachedGB / metrics.memTotalGB) : 0
-        var sx = barRect.minX
-        for (frac, col) in [(CGFloat(metrics.memActiveFrac), green), (CGFloat(metrics.memWiredFrac), blue), (CGFloat(metrics.memCompressedFrac), amber), (CGFloat(cacheFrac), purple.withAlphaComponent(0.55))] {
-            let sw = max(0, min(barRect.maxX - sx, barRect.width * frac))
-            if sw > 0.5 {
-                ctx.setFillColor(col.cgColor)
-                ctx.fill(CGRect(x: sx, y: barRect.minY, width: sw, height: barRect.height))
-                sx += sw
+            let barRect = CGRect(x: z1.minX, y: 5.5, width: z1.width, height: 6.5)
+            if dirtyRect.intersects(barRect) {
+                let barPath = CGPath(roundedRect: barRect, cornerWidth: 3.25, cornerHeight: 3.25, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(barPath)
+                ctx.clip()
+                ctx.setFillColor(NSColor(calibratedWhite: 0.15, alpha: 1.0).cgColor)
+                ctx.fill(barRect)
+                let cacheFrac = metrics.memTotalGB > 0 ? min(1.0, metrics.memCachedGB / metrics.memTotalGB) : 0
+                var sx = barRect.minX
+                for (frac, col) in [(CGFloat(metrics.memActiveFrac), green), (CGFloat(metrics.memWiredFrac), blue), (CGFloat(metrics.memCompressedFrac), amber), (CGFloat(cacheFrac), purple.withAlphaComponent(0.55))] {
+                    let sw = max(0, min(barRect.maxX - sx, barRect.width * frac))
+                    if sw > 0.5 {
+                        ctx.setFillColor(col.cgColor)
+                        ctx.fill(CGRect(x: sx, y: barRect.minY, width: sw, height: barRect.height))
+                        sx += sw
+                    }
+                }
+                ctx.restoreGState()
             }
+            drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
         }
-        ctx.restoreGState()
-        drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
 
         // Zone 2: Detailed 3x2 Breakdown Grid (App, Wired, Compressed, Cached, Free, Swap)
         let z2 = NSRect(x: x0 + z1W + 5, y: 0, width: z2W - 11, height: rect.height)
-        let colW = z2.width / 3.0
-        let freeGB = max(0, metrics.memTotalGB - metrics.memUsedGB)
-        let items: [(Int, Int, String, String, NSColor)] = [
-            (0, 0, "APP", String(format: "%.1fG", metrics.memAppGB), green),
-            (0, 1, "WIR", String(format: "%.1fG", metrics.memWiredGB), blue),
-            (1, 0, "CMP", String(format: "%.1fG", metrics.memCompressedGB), amber),
-            (1, 1, "CCH", String(format: "%.1fG", metrics.memCachedGB), purple),
-            (2, 0, "FRE", String(format: "%.1fG", freeGB), NSColor(calibratedWhite: 0.85, alpha: 1.0)),
-            (2, 1, "SWP", String(format: "%.1fG", metrics.swapUsedGB), metrics.swapUsedGB > 0.05 ? coral : NSColor(calibratedWhite: 0.48, alpha: 1.0))
-        ]
-        for (col, row, tag, val, color) in items {
-            let cx = z2.minX + CGFloat(col) * colW
-            let y: CGFloat = (row == 0) ? 16.5 : 4.0
-            ctx.saveGState()
-            ctx.setFillColor(color.cgColor)
-            ctx.fillEllipse(in: CGRect(x: cx, y: y + 3.0, width: 4.5, height: 4.5))
-            ctx.restoreGState()
-            drawText(tag, at: NSPoint(x: cx + 7, y: y + 0.5), size: 7.8, weight: .semibold, color: NSColor(calibratedWhite: 0.54, alpha: 1.0), mono: true)
-            drawText(val, at: NSPoint(x: cx + 31, y: y), size: 8.8, weight: .bold, color: color, mono: true)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W, y: 0, width: z2W, height: rect.height)) {
+            let colW = z2.width / 3.0
+            let freeGB = max(0, metrics.memTotalGB - metrics.memUsedGB)
+            let items: [(Int, Int, String, String, NSColor)] = [
+                (0, 0, "APP", String(format: "%.1fG", metrics.memAppGB), green),
+                (0, 1, "WIR", String(format: "%.1fG", metrics.memWiredGB), blue),
+                (1, 0, "CMP", String(format: "%.1fG", metrics.memCompressedGB), amber),
+                (1, 1, "CCH", String(format: "%.1fG", metrics.memCachedGB), purple),
+                (2, 0, "FRE", String(format: "%.1fG", freeGB), NSColor(calibratedWhite: 0.85, alpha: 1.0)),
+                (2, 1, "SWP", String(format: "%.1fG", metrics.swapUsedGB), metrics.swapUsedGB > 0.05 ? coral : NSColor(calibratedWhite: 0.48, alpha: 1.0))
+            ]
+            for (col, row, tag, val, color) in items {
+                let cx = z2.minX + CGFloat(col) * colW
+                let y: CGFloat = (row == 0) ? 16.5 : 4.0
+                ctx.saveGState()
+                ctx.setFillColor(color.cgColor)
+                ctx.fillEllipse(in: CGRect(x: cx, y: y + 3.0, width: 4.5, height: 4.5))
+                ctx.restoreGState()
+                drawText(tag, at: NSPoint(x: cx + 7, y: y + 0.5), size: 7.8, weight: .semibold, color: NSColor(calibratedWhite: 0.54, alpha: 1.0), mono: true)
+                drawText(val, at: NSPoint(x: cx + 31, y: y), size: 8.8, weight: .bold, color: color, mono: true)
+            }
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
         }
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
 
         // Zone 3: Expanded 48s RAM History Graph
         let z3 = CGRect(x: x0 + z1W + z2W + 4, y: 3, width: z3W - 10, height: rect.height - 6)
-        let peakRAM = metrics.memHistory.max() ?? pct
-        drawExpandedGraph(
-            ctx: ctx,
-            values: metrics.memHistory,
-            maxValue: 100.0,
-            rect: z3,
-            strokeColor: green,
-            fillAlpha: 0.26,
-            guideFrac: 0.75,
-            leftTag: "48s",
-            rightTag: String(format: "PK %.0f%%", peakRAM)
-        )
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W + z2W, y: 0, width: z3W, height: rect.height)) {
+            let peakRAM = metrics.memHistory.max() ?? pct
+            drawExpandedGraph(
+                ctx: ctx,
+                values: metrics.memHistory,
+                maxValue: 100.0,
+                rect: z3,
+                strokeColor: green,
+                fillAlpha: 0.26,
+                guideFrac: 0.75,
+                leftTag: "48s",
+                rightTag: String(format: "PK %.0f%%", peakRAM)
+            )
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
+        }
 
         // Zone 4: Rightmost Top-3 RAM Processes
         let z4 = NSRect(x: x0 + z1W + z2W + z3W + 5, y: 0, width: max(80, z4W - 5), height: rect.height)
-        let rows = topRAMProcesses.map { proc -> (name: String, value: String) in
-            let v = proc.mb >= 1024 ? String(format: "%.1fG", proc.mb / 1024.0) : String(format: "%.0fM", proc.mb)
-            return (name: proc.name, value: v)
+        if dirtyRect.intersects(z4) {
+            let rows = topRAMProcesses.map { proc -> (name: String, value: String) in
+                let v = proc.mb >= 1024 ? String(format: "%.1fG", proc.mb / 1024.0) : String(format: "%.0fM", proc.mb)
+                return (name: proc.name, value: v)
+            }
+            drawTopProcessColumn(ctx: ctx, rect: z4, rows: rows, accent: green, emptyText: "No RAM procs")
         }
-        drawTopProcessColumn(ctx: ctx, rect: z4, rows: rows, accent: green, emptyText: "No RAM procs")
     }
 
     // MARK: - 3. M2 Thermal & Fan Expanded Inspector (Die Avg/Peak + P/E/SoC Clusters + Temp Graph + Fan Gauge)
-    private func drawThermalInspector(ctx: CGContext, rect: NSRect, accent: NSColor) {
+    private func drawThermalInspector(ctx: CGContext, rect: NSRect, accent: NSColor, dirtyRect: NSRect) {
         let w = rect.width
         let x0 = rect.minX
 
@@ -2605,88 +2693,96 @@ final class CockpitView: NSView {
 
         // Zone 1: Avg & Peak + Thermal State
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
-        let avgStr = metrics.socTempC > 0 ? String(format: "%.0f°C", metrics.socTempC) : "--°C"
-        drawRollingNumeric(ctx: ctx, key: "inspector.temp", text: avgStr, anchorX: z1.minX, y: 15.5, alignment: .left, size: 12, weight: .bold, color: accent)
-        if metrics.socPeakTempC > 0 {
-            drawTextRight(String(format: "PK %.0f°", metrics.socPeakTempC), rightX: z1.maxX, y: 16.5, size: 9.0, weight: .semibold, color: tempColor(for: metrics.socPeakTempC), mono: true)
-        }
-
-        let (stateLabel, stateColor): (String, NSColor) = {
-            switch metrics.thermalStateRaw {
-            case 0: return ("NOMINAL", NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.56, alpha: 1.0))
-            case 1: return ("FAIR", NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.22, alpha: 1.0))
-            case 2: return ("SERIOUS", NSColor(calibratedRed: 0.99, green: 0.54, blue: 0.20, alpha: 1.0))
-            default: return ("CRITICAL", NSColor(calibratedRed: 1.0, green: 0.30, blue: 0.30, alpha: 1.0))
+        if dirtyRect.intersects(NSRect(x: x0, y: 0, width: z1W, height: rect.height)) {
+            let avgStr = metrics.socTempC > 0 ? String(format: "%.0f°C", metrics.socTempC) : "--°C"
+            drawRollingNumeric(ctx: ctx, key: "inspector.temp", text: avgStr, anchorX: z1.minX, y: 15.5, alignment: .left, size: 12, weight: .bold, color: accent)
+            if metrics.socPeakTempC > 0 {
+                drawTextRight(String(format: "PK %.0f°", metrics.socPeakTempC), rightX: z1.maxX, y: 16.5, size: 9.0, weight: .semibold, color: tempColor(for: metrics.socPeakTempC), mono: true)
             }
-        }()
-        drawText(stateLabel, at: NSPoint(x: z1.minX, y: 4.5), size: 8.2, weight: .bold, color: stateColor, mono: true)
-        if metrics.batteryTempC > 0 {
-            drawTextRight(String(format: "BAT %.0f°", metrics.batteryTempC), rightX: z1.maxX, y: 4.5, size: 8.2, weight: .medium, color: NSColor(calibratedWhite: 0.56, alpha: 1.0), mono: true)
+
+            let (stateLabel, stateColor): (String, NSColor) = {
+                switch metrics.thermalStateRaw {
+                case 0: return ("NOMINAL", NSColor(calibratedRed: 0.24, green: 0.88, blue: 0.56, alpha: 1.0))
+                case 1: return ("FAIR", NSColor(calibratedRed: 0.98, green: 0.78, blue: 0.22, alpha: 1.0))
+                case 2: return ("SERIOUS", NSColor(calibratedRed: 0.99, green: 0.54, blue: 0.20, alpha: 1.0))
+                default: return ("CRITICAL", NSColor(calibratedRed: 1.0, green: 0.30, blue: 0.30, alpha: 1.0))
+                }
+            }()
+            drawText(stateLabel, at: NSPoint(x: z1.minX, y: 4.5), size: 8.2, weight: .bold, color: stateColor, mono: true)
+            if metrics.batteryTempC > 0 {
+                drawTextRight(String(format: "BAT %.0f°", metrics.batteryTempC), rightX: z1.maxX, y: 4.5, size: 8.2, weight: .medium, color: NSColor(calibratedWhite: 0.56, alpha: 1.0), mono: true)
+            }
+            drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
         }
-        drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
 
         // Zone 2: Cluster Temps (P-Core, E-Core, SoC Die)
         let z2 = NSRect(x: x0 + z1W + 5, y: 0, width: z2W - 11, height: rect.height)
-        let clusters: [(String, Double)] = [
-            ("P-CORE", metrics.pCoreTempC > 0 ? metrics.pCoreTempC : metrics.socPeakTempC),
-            ("E-CORE", metrics.eCoreTempC > 0 ? metrics.eCoreTempC : metrics.socTempC),
-            ("SoC DIE", metrics.socClusterTempC > 0 ? metrics.socClusterTempC : metrics.socTempC)
-        ]
-        let colGap: CGFloat = 6
-        let colW = (z2.width - colGap * 2) / 3.0
-        for (i, (label, t)) in clusters.enumerated() {
-            let cx = z2.minX + CGFloat(i) * (colW + colGap)
-            let col = tempColor(for: t)
-            let tStr = t > 0 ? String(format: "%.0f°C", t) : "--"
-            drawTextCentered(tStr, centerX: cx + colW / 2.0, y: 18.0, size: 9.0, weight: .bold, color: col, mono: true)
-            let frac = t > 0 ? CGFloat(min(1.0, max(0.0, (t - 25.0) / 75.0))) : 0
-            drawRoundedBar(ctx: ctx, rect: CGRect(x: cx, y: 11.5, width: colW, height: 4.5), fraction: frac, fillColor: col)
-            drawTextCentered(label, centerX: cx + colW / 2.0, y: 1.5, size: 7.2, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0), mono: true)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W, y: 0, width: z2W, height: rect.height)) {
+            let clusters: [(String, Double)] = [
+                ("P-CORE", metrics.pCoreTempC > 0 ? metrics.pCoreTempC : metrics.socPeakTempC),
+                ("E-CORE", metrics.eCoreTempC > 0 ? metrics.eCoreTempC : metrics.socTempC),
+                ("SoC DIE", metrics.socClusterTempC > 0 ? metrics.socClusterTempC : metrics.socTempC)
+            ]
+            let colGap: CGFloat = 6
+            let colW = (z2.width - colGap * 2) / 3.0
+            for (i, (label, t)) in clusters.enumerated() {
+                let cx = z2.minX + CGFloat(i) * (colW + colGap)
+                let col = tempColor(for: t)
+                let tStr = t > 0 ? String(format: "%.0f°C", t) : "--"
+                drawTextCentered(tStr, centerX: cx + colW / 2.0, y: 18.0, size: 9.0, weight: .bold, color: col, mono: true)
+                let frac = t > 0 ? CGFloat(min(1.0, max(0.0, (t - 25.0) / 75.0))) : 0
+                drawRoundedBar(ctx: ctx, rect: CGRect(x: cx, y: 11.5, width: colW, height: 4.5), fraction: frac, fillColor: col)
+                drawTextCentered(label, centerX: cx + colW / 2.0, y: 1.5, size: 7.2, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0), mono: true)
+            }
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
         }
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
 
         // Zone 3: Expanded Thermal History Graph
         let z3 = CGRect(x: x0 + z1W + z2W + 4, y: 3, width: z3W - 10, height: rect.height - 6)
-        let validTemps = metrics.tempHistory.filter { $0 > 0 }
-        let minT = validTemps.min() ?? max(30, metrics.socTempC)
-        let maxT = validTemps.max() ?? max(30, metrics.socTempC)
-        drawExpandedGraph(
-            ctx: ctx,
-            values: metrics.tempHistory,
-            minValue: 25.0,
-            maxValue: 100.0,
-            rect: z3,
-            strokeColor: accent,
-            fillAlpha: 0.25,
-            guideFrac: (65.0 - 25.0) / 75.0,
-            leftTag: validTemps.isEmpty ? "TEMP" : String(format: "LO %.0f°", minT),
-            rightTag: validTemps.isEmpty ? nil : String(format: "HI %.0f°", maxT)
-        )
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W + z2W, y: 0, width: z3W, height: rect.height)) {
+            let validTemps = metrics.tempHistory.filter { $0 > 0 }
+            let minT = validTemps.min() ?? max(30, metrics.socTempC)
+            let maxT = validTemps.max() ?? max(30, metrics.socTempC)
+            drawExpandedGraph(
+                ctx: ctx,
+                values: metrics.tempHistory,
+                minValue: 25.0,
+                maxValue: 100.0,
+                rect: z3,
+                strokeColor: accent,
+                fillAlpha: 0.25,
+                guideFrac: (65.0 - 25.0) / 75.0,
+                leftTag: validTemps.isEmpty ? "TEMP" : String(format: "LO %.0f°", minT),
+                rightTag: validTemps.isEmpty ? nil : String(format: "HI %.0f°", maxT)
+            )
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
+        }
 
         // Zone 4: Fan Telemetry Gauge
         let z4 = NSRect(x: x0 + z1W + z2W + z3W + 6, y: 0, width: max(100, z4W - 6), height: rect.height)
-        let fanColor = metrics.fanRPM > 4000
-            ? NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.24, alpha: 1.0)
-            : NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 1.0)
-        if metrics.fanAvailable {
-            let fanPct = metrics.fanMaxRPM > 0 ? min(100, Int(round((metrics.fanRPM / metrics.fanMaxRPM) * 100.0))) : 0
-            let rpmText = metrics.fanRPM < 100 ? "FAN 0 RPM (SILENT)" : String(format: "FAN %.0f RPM", metrics.fanRPM)
-            drawText(rpmText, at: NSPoint(x: z4.minX, y: 16.0), size: 9.5, weight: .bold, color: metrics.fanRPM < 100 ? NSColor(calibratedWhite: 0.56, alpha: 1.0) : fanColor, mono: true)
-            drawTextRight("\(fanPct)%", rightX: z4.maxX, y: 16.0, size: 9.5, weight: .bold, color: fanColor, mono: true)
+        if dirtyRect.intersects(z4) {
+            let fanColor = metrics.fanRPM > 4000
+                ? NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.24, alpha: 1.0)
+                : NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 1.0)
+            if metrics.fanAvailable {
+                let fanPct = metrics.fanMaxRPM > 0 ? min(100, Int(round((metrics.fanRPM / metrics.fanMaxRPM) * 100.0))) : 0
+                let rpmText = metrics.fanRPM < 100 ? "FAN 0 RPM (SILENT)" : String(format: "FAN %.0f RPM", metrics.fanRPM)
+                drawText(rpmText, at: NSPoint(x: z4.minX, y: 16.0), size: 9.5, weight: .bold, color: metrics.fanRPM < 100 ? NSColor(calibratedWhite: 0.56, alpha: 1.0) : fanColor, mono: true)
+                drawTextRight("\(fanPct)%", rightX: z4.maxX, y: 16.0, size: 9.5, weight: .bold, color: fanColor, mono: true)
 
-            let barW = max(60, z4.width - 54)
-            let frac = metrics.fanMaxRPM > 0 ? CGFloat(min(1.0, max(0.0, metrics.fanRPM / metrics.fanMaxRPM))) : 0
-            drawRoundedBar(ctx: ctx, rect: CGRect(x: z4.minX, y: 6.0, width: barW, height: 6.0), fraction: frac, fillColor: fanColor)
-            drawTextRight(String(format: "MAX %.1fk", metrics.fanMaxRPM / 1000.0), rightX: z4.maxX, y: 4.0, size: 8.0, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
-        } else {
-            drawText("FAN PASSIVE", at: NSPoint(x: z4.minX, y: 16.0), size: 9.5, weight: .bold, color: NSColor(calibratedWhite: 0.56, alpha: 1.0), mono: true)
-            drawText("No active cooling fan detected", at: NSPoint(x: z4.minX, y: 4.5), size: 8.0, weight: .medium, color: NSColor(calibratedWhite: 0.42, alpha: 1.0))
+                let barW = max(60, z4.width - 54)
+                let frac = metrics.fanMaxRPM > 0 ? CGFloat(min(1.0, max(0.0, metrics.fanRPM / metrics.fanMaxRPM))) : 0
+                drawRoundedBar(ctx: ctx, rect: CGRect(x: z4.minX, y: 6.0, width: barW, height: 6.0), fraction: frac, fillColor: fanColor)
+                drawTextRight(String(format: "MAX %.1fk", metrics.fanMaxRPM / 1000.0), rightX: z4.maxX, y: 4.0, size: 8.0, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
+            } else {
+                drawText("FAN PASSIVE", at: NSPoint(x: z4.minX, y: 16.0), size: 9.5, weight: .bold, color: NSColor(calibratedWhite: 0.56, alpha: 1.0), mono: true)
+                drawText("No active cooling fan detected", at: NSPoint(x: z4.minX, y: 4.5), size: 8.0, weight: .medium, color: NSColor(calibratedWhite: 0.42, alpha: 1.0))
+            }
         }
     }
 
     // MARK: - 4. Power & Battery Expanded Inspector (Sys/In/Batt Flow + 48s Watt Graph + Battery + Health/Cycles)
-    private func drawPowerInspector(ctx: CGContext, rect: NSRect, accent: NSColor) {
+    private func drawPowerInspector(ctx: CGContext, rect: NSRect, accent: NSColor, dirtyRect: NSRect) {
         let w = rect.width
         let x0 = rect.minX
         let cyan = NSColor(calibratedRed: 0.28, green: 0.84, blue: 0.98, alpha: 1.0)
@@ -2703,65 +2799,75 @@ final class CockpitView: NSView {
 
         // Zone 1: Live Power Flow (SYS / IN / BATT / PD)
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
-        drawText("SYS", at: NSPoint(x: z1.minX, y: 17.0), size: 8.2, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
-        drawRollingNumeric(ctx: ctx, key: "inspector.power.sys", text: String(format: "%.1fW", metrics.powerWatts), anchorX: z1.minX + 24, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: sysColor)
-        let inColor = metrics.isPluggedIn ? green : NSColor(calibratedWhite: 0.42, alpha: 1.0)
-        drawRollingNumeric(ctx: ctx, key: "inspector.power.in", text: String(format: "%@ %.1fW", metrics.isPluggedIn ? "⚡IN" : "IN", metrics.chargerInWatts), anchorX: z1.maxX, y: 16.0, alignment: .right, size: 9.5, weight: .bold, color: inColor)
+        if dirtyRect.intersects(NSRect(x: x0, y: 0, width: z1W, height: rect.height)) {
+            drawText("SYS", at: NSPoint(x: z1.minX, y: 17.0), size: 8.2, weight: .semibold, color: NSColor(calibratedWhite: 0.52, alpha: 1.0))
+            drawRollingNumeric(ctx: ctx, key: "inspector.power.sys", text: String(format: "%.1fW", metrics.powerWatts), anchorX: z1.minX + 24, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: sysColor)
+            let inColor = metrics.isPluggedIn ? green : NSColor(calibratedWhite: 0.42, alpha: 1.0)
+            drawRollingNumeric(ctx: ctx, key: "inspector.power.in", text: String(format: "%@ %.1fW", metrics.isPluggedIn ? "⚡IN" : "IN", metrics.chargerInWatts), anchorX: z1.maxX, y: 16.0, alignment: .right, size: 9.5, weight: .bold, color: inColor)
 
-        let battFlowColor = metrics.batteryNetWatts >= 0.1 ? green : (metrics.batteryNetWatts <= -0.1 ? amber : NSColor(calibratedWhite: 0.55, alpha: 1.0))
-        drawText(String(format: "BATT %+.1fW", metrics.batteryNetWatts), at: NSPoint(x: z1.minX, y: 4.0), size: 8.8, weight: .semibold, color: battFlowColor, mono: true)
-        let adapterStr = metrics.isPluggedIn
-            ? (metrics.adapterMaxWatts > 0 ? "\(metrics.adapterMaxWatts)W PD" : "AC POWER")
-            : "ON BATT"
-        drawTextRight(adapterStr, rightX: z1.maxX, y: 4.5, size: 8.2, weight: .semibold, color: NSColor(calibratedWhite: 0.58, alpha: 1.0), mono: true)
-        drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
+            if dirtyRect.intersects(NSRect(x: z1.minX, y: 0, width: z1.width, height: 14)) {
+                let battFlowColor = metrics.batteryNetWatts >= 0.1 ? green : (metrics.batteryNetWatts <= -0.1 ? amber : NSColor(calibratedWhite: 0.55, alpha: 1.0))
+                drawText(String(format: "BATT %+.1fW", metrics.batteryNetWatts), at: NSPoint(x: z1.minX, y: 4.0), size: 8.8, weight: .semibold, color: battFlowColor, mono: true)
+                let adapterStr = metrics.isPluggedIn
+                    ? (metrics.adapterMaxWatts > 0 ? "\(metrics.adapterMaxWatts)W PD" : "AC POWER")
+                    : "ON BATT"
+                drawTextRight(adapterStr, rightX: z1.maxX, y: 4.5, size: 8.2, weight: .semibold, color: NSColor(calibratedWhite: 0.58, alpha: 1.0), mono: true)
+            }
+            drawDivider(ctx: ctx, x: x0 + z1W - 2, height: rect.height)
+        }
 
         // Zone 2: Expanded 48s Power Draw + Charger In Graph
         let z2 = CGRect(x: x0 + z1W + 4, y: 3, width: z2W - 10, height: rect.height - 6)
-        let peakDraw = metrics.powerHistory.max() ?? metrics.powerWatts
-        let peakIn = metrics.isPluggedIn ? (metrics.chargerInHistory.max() ?? metrics.chargerInWatts) : 0
-        let maxW = max(15.0, max(peakDraw, peakIn) * 1.15)
-        drawExpandedGraph(
-            ctx: ctx,
-            values: metrics.powerHistory,
-            secondaryValues: metrics.isPluggedIn ? metrics.chargerInHistory : nil,
-            maxValue: maxW,
-            rect: z2,
-            strokeColor: sysColor,
-            secondaryColor: green,
-            fillAlpha: 0.25,
-            guideFrac: 0.5,
-            leftTag: "DRAW 48s",
-            rightTag: String(format: "PK %.1fW", peakDraw),
-            rightTagColor: sysColor
-        )
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W, y: 0, width: z2W, height: rect.height)) {
+            let peakDraw = metrics.powerHistory.max() ?? metrics.powerWatts
+            let peakIn = metrics.isPluggedIn ? (metrics.chargerInHistory.max() ?? metrics.chargerInWatts) : 0
+            let maxW = max(15.0, max(peakDraw, peakIn) * 1.15)
+            drawExpandedGraph(
+                ctx: ctx,
+                values: metrics.powerHistory,
+                secondaryValues: metrics.isPluggedIn ? metrics.chargerInHistory : nil,
+                maxValue: maxW,
+                rect: z2,
+                strokeColor: sysColor,
+                secondaryColor: green,
+                fillAlpha: 0.25,
+                guideFrac: 0.5,
+                leftTag: "DRAW 48s",
+                rightTag: String(format: "PK %.1fW", peakDraw),
+                rightTagColor: sysColor
+            )
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W - 2, height: rect.height)
+        }
 
         // Zone 3: Battery Percentage + Wide Gauge + Time Remaining
         let z3 = NSRect(x: x0 + z1W + z2W + 6, y: 0, width: z3W - 12, height: rect.height)
-        let battColor = (metrics.batteryPercent <= 15 && !metrics.isPluggedIn) ? red : (metrics.isCharging ? green : NSColor(calibratedWhite: 0.88, alpha: 1.0))
-        drawText("\(metrics.batteryPercent)%", at: NSPoint(x: z3.minX, y: 15.5), size: 11.5, weight: .bold, color: battColor, mono: true)
-        let statusStr = metrics.isCharging ? "CHARGING" : (metrics.isPluggedIn ? "PLUGGED" : "BATTERY")
-        drawText(statusStr, at: NSPoint(x: z3.minX + 38, y: 17.0), size: 8.0, weight: .semibold, color: NSColor(calibratedWhite: 0.56, alpha: 1.0))
-        if let mins = metrics.minutesRemaining {
-            let remStr = String(format: "%dh%02dm", mins / 60, mins % 60)
-            drawTextRight(remStr, rightX: z3.maxX, y: 16.5, size: 8.8, weight: .bold, color: battColor, mono: true)
+        if dirtyRect.intersects(NSRect(x: x0 + z1W + z2W, y: 0, width: z3W, height: rect.height)) {
+            let battColor = (metrics.batteryPercent <= 15 && !metrics.isPluggedIn) ? red : (metrics.isCharging ? green : NSColor(calibratedWhite: 0.88, alpha: 1.0))
+            drawText("\(metrics.batteryPercent)%", at: NSPoint(x: z3.minX, y: 15.5), size: 11.5, weight: .bold, color: battColor, mono: true)
+            let statusStr = metrics.isCharging ? "CHARGING" : (metrics.isPluggedIn ? "PLUGGED" : "BATTERY")
+            drawText(statusStr, at: NSPoint(x: z3.minX + 38, y: 17.0), size: 8.0, weight: .semibold, color: NSColor(calibratedWhite: 0.56, alpha: 1.0))
+            if let mins = metrics.minutesRemaining {
+                let remStr = String(format: "%dh%02dm", mins / 60, mins % 60)
+                drawTextRight(remStr, rightX: z3.maxX, y: 16.5, size: 8.8, weight: .bold, color: battColor, mono: true)
+            }
+            drawRoundedBar(ctx: ctx, rect: CGRect(x: z3.minX, y: 5.5, width: z3.width, height: 6.5), fraction: CGFloat(metrics.batteryPercent) / 100.0, fillColor: battColor)
+            drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
         }
-        drawRoundedBar(ctx: ctx, rect: CGRect(x: z3.minX, y: 5.5, width: z3.width, height: 6.5), fraction: CGFloat(metrics.batteryPercent) / 100.0, fillColor: battColor)
-        drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
 
         // Zone 4: Battery Health, Cycles, Voltage & Battery Temp
         let z4 = NSRect(x: x0 + z1W + z2W + z3W + 6, y: 0, width: max(90, z4W - 6), height: rect.height)
-        let healthStr = metrics.batteryHealthPct > 0 ? "HLTH \(metrics.batteryHealthPct)%" : "HLTH --"
-        let healthColor = metrics.batteryHealthPct >= 85 ? green : (metrics.batteryHealthPct >= 75 ? accent : red)
-        drawText(healthStr, at: NSPoint(x: z4.minX, y: 16.5), size: 8.8, weight: .bold, color: metrics.batteryHealthPct > 0 ? healthColor : NSColor(calibratedWhite: 0.52, alpha: 1.0), mono: true)
-        let cycStr = metrics.batteryCycleCount > 0 ? "\(metrics.batteryCycleCount) CYC" : "-- CYC"
-        drawTextRight(cycStr, rightX: z4.maxX, y: 16.5, size: 8.5, weight: .medium, color: NSColor(calibratedWhite: 0.70, alpha: 1.0), mono: true)
+        if dirtyRect.intersects(z4) {
+            let healthStr = metrics.batteryHealthPct > 0 ? "HLTH \(metrics.batteryHealthPct)%" : "HLTH --"
+            let healthColor = metrics.batteryHealthPct >= 85 ? green : (metrics.batteryHealthPct >= 75 ? accent : red)
+            drawText(healthStr, at: NSPoint(x: z4.minX, y: 16.5), size: 8.8, weight: .bold, color: metrics.batteryHealthPct > 0 ? healthColor : NSColor(calibratedWhite: 0.52, alpha: 1.0), mono: true)
+            let cycStr = metrics.batteryCycleCount > 0 ? "\(metrics.batteryCycleCount) CYC" : "-- CYC"
+            drawTextRight(cycStr, rightX: z4.maxX, y: 16.5, size: 8.5, weight: .medium, color: NSColor(calibratedWhite: 0.70, alpha: 1.0), mono: true)
 
-        let voltStr = metrics.batteryVoltageV > 0 ? String(format: "%.2fV", metrics.batteryVoltageV) : "--V"
-        drawText(voltStr, at: NSPoint(x: z4.minX, y: 4.0), size: 8.8, weight: .semibold, color: cyan, mono: true)
-        let btStr = metrics.batteryTempC > 0 ? String(format: "%.1f°C", metrics.batteryTempC) : "--°C"
-        drawTextRight(btStr, rightX: z4.maxX, y: 4.0, size: 8.5, weight: .semibold, color: tempColor(for: metrics.batteryTempC), mono: true)
+            let voltStr = metrics.batteryVoltageV > 0 ? String(format: "%.2fV", metrics.batteryVoltageV) : "--V"
+            drawText(voltStr, at: NSPoint(x: z4.minX, y: 4.0), size: 8.8, weight: .semibold, color: cyan, mono: true)
+            let btStr = metrics.batteryTempC > 0 ? String(format: "%.1f°C", metrics.batteryTempC) : "--°C"
+            drawTextRight(btStr, rightX: z4.maxX, y: 4.0, size: 8.5, weight: .semibold, color: tempColor(for: metrics.batteryTempC), mono: true)
+        }
     }
 
     // MARK: - 5. Network & Privacy Expanded Inspector (Down/Up + Dual Graph + Interface/Session Totals + Tunnel Pills)
@@ -3113,164 +3219,169 @@ final class CockpitView: NSView {
         return min(1.0, max(0.0, (x - trackRect.minX) / trackRect.width))
     }
 
-    private func drawMediaOverlay(ctx: CGContext) {
+    private func drawMediaOverlay(ctx: CGContext, dirtyRect: NSRect) {
         let r = mediaOverlayRects(for: bounds)
         let accent = NSColor(calibratedRed: 0.20, green: 0.85, blue: 0.56, alpha: 1.0)
         let cyan = NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0)
+        let nowTime = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
 
-        // Transport Buttons: Prev · Play/Pause · Next
-        drawMediaButton(ctx: ctx, rect: r.prev, symbol: "backward.fill", pressed: mediaPressedButton == .prev, accent: nil)
-        drawMediaButton(
-            ctx: ctx,
-            rect: r.playPause,
-            symbol: mediaState.isPlaying ? "pause.fill" : "play.fill",
-            pressed: mediaPressedButton == .playPause,
-            accent: accent
-        )
-        drawMediaButton(ctx: ctx, rect: r.next, symbol: "forward.fill", pressed: mediaPressedButton == .next, accent: nil)
+        // Transport Buttons: Prev · Play/Pause · Next (skip when only lyrics/scrubber/meta is dirty!)
+        if dirtyRect.intersects(r.prev) {
+            drawMediaButton(ctx: ctx, rect: r.prev, symbol: "backward.fill", pressed: mediaPressedButton == .prev, accent: nil)
+        }
+        if dirtyRect.intersects(r.playPause) {
+            drawMediaButton(
+                ctx: ctx,
+                rect: r.playPause,
+                symbol: mediaState.isPlaying ? "pause.fill" : "play.fill",
+                pressed: mediaPressedButton == .playPause,
+                accent: accent
+            )
+        }
+        if dirtyRect.intersects(r.next) {
+            drawMediaButton(ctx: ctx, rect: r.next, symbol: "forward.fill", pressed: mediaPressedButton == .next, accent: nil)
+        }
 
         // Track Metadata: [26x26 Album Cover]  [Marquee Title / Artist]  [24x24 Playing App Logo]
-        let textRect = mediaTextClipRect(metaRect: r.meta)
+        if dirtyRect.intersects(r.meta) {
+            let textRect = mediaTextClipRect(metaRect: r.meta)
 
-        if let art = mediaState.artwork {
-            let artSize: CGFloat = 26
-            let artRect = CGRect(x: r.meta.minX, y: (bounds.height - artSize) / 2.0, width: artSize, height: artSize)
-            let artPath = CGPath(roundedRect: artRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
-            ctx.saveGState()
-            ctx.addPath(artPath)
-            ctx.clip()
-            art.draw(in: artRect)
-            ctx.restoreGState()
+            if let art = mediaState.artwork {
+                let artSize: CGFloat = 26
+                let artRect = CGRect(x: r.meta.minX, y: (bounds.height - artSize) / 2.0, width: artSize, height: artSize)
+                let artPath = CGPath(roundedRect: artRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+                ctx.saveGState()
+                ctx.addPath(artPath)
+                ctx.clip()
+                art.draw(in: artRect)
+                ctx.restoreGState()
 
-            ctx.saveGState()
-            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.22).cgColor)
-            ctx.setLineWidth(0.75)
-            ctx.addPath(artPath)
-            ctx.strokePath()
-            ctx.restoreGState()
+                ctx.saveGState()
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.22).cgColor)
+                ctx.setLineWidth(0.75)
+                ctx.addPath(artPath)
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+
+            if let appLogo = mediaState.appIcon {
+                let logoSize: CGFloat = 24
+                let logoRect = CGRect(x: r.meta.maxX - logoSize, y: (bounds.height - logoSize) / 2.0, width: logoSize, height: logoSize)
+                appLogo.draw(in: logoRect)
+            }
+
+            let elapsedSinceOpen = max(0, nowTime - mediaOverlayStartTime)
+            drawMarqueeText(
+                ctx: ctx,
+                text: mediaState.title,
+                clipRect: CGRect(x: textRect.minX, y: 14.5, width: textRect.width, height: 14.5),
+                y: 15.5,
+                size: 10.5,
+                weight: .semibold,
+                color: .white,
+                elapsed: elapsedSinceOpen
+            )
+            drawMarqueeText(
+                ctx: ctx,
+                text: mediaSubtitleText(),
+                clipRect: CGRect(x: textRect.minX, y: 1.5, width: textRect.width, height: 13.0),
+                y: 3.5,
+                size: 8.5,
+                weight: .medium,
+                color: NSColor(calibratedWhite: 0.56, alpha: 1.0),
+                elapsed: elapsedSinceOpen
+            )
         }
-
-        // Right-side symmetric Playing App Logo (Apple Music / Spotify / Zen / IINA / VLC)
-        if let appLogo = mediaState.appIcon {
-            let logoSize: CGFloat = 24
-            let logoRect = CGRect(x: r.meta.maxX - logoSize, y: (bounds.height - logoSize) / 2.0, width: logoSize, height: logoSize)
-            appLogo.draw(in: logoRect)
-        }
-
-        // Marquee-scrolling Title & Subtitle (pauses 1.5s, then smoothly scrolls if overflowing!)
-        let nowTime = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
-        let elapsedSinceOpen = max(0, nowTime - mediaOverlayStartTime)
-        drawMarqueeText(
-            ctx: ctx,
-            text: mediaState.title,
-            clipRect: CGRect(x: textRect.minX, y: 14.5, width: textRect.width, height: 14.5),
-            y: 15.5,
-            size: 10.5,
-            weight: .semibold,
-            color: .white,
-            elapsed: elapsedSinceOpen
-        )
-        drawMarqueeText(
-            ctx: ctx,
-            text: mediaSubtitleText(),
-            clipRect: CGRect(x: textRect.minX, y: 1.5, width: textRect.width, height: 13.0),
-            y: 3.5,
-            size: 8.5,
-            weight: .medium,
-            color: NSColor(calibratedWhite: 0.56, alpha: 1.0),
-            elapsed: elapsedSinceOpen
-        )
 
         // Live Time-Synced Lyrics Pill (between song metadata and player scrubber when supported)
-        if r.lyrics.width > 0, let lyrics = currentLyrics {
+        if r.lyrics.width > 0, dirtyRect.intersects(r.lyrics), let lyrics = currentLyrics {
             let curElapsed = currentPlaybackElapsed()
             drawMediaLyricsPill(ctx: ctx, rect: r.lyrics, lyrics: lyrics, elapsed: curElapsed, nowTime: nowTime, accent: accent)
         }
 
-        // Interactive Media Scrubber
-        if mediaState.canSeek && mediaState.duration > 0 {
-            let curElapsed = isScrubbingMedia
-                ? Double(scrubPreviewFraction) * mediaState.duration
-                : mediaState.interpolatedElapsed()
-            let frac = CGFloat(min(1.0, max(0.0, curElapsed / mediaState.duration)))
+        // Interactive Media Scrubber (skip during 60 FPS lyrics-only frames!)
+        if dirtyRect.intersects(r.scrubberHit) {
+            if mediaState.canSeek && mediaState.duration > 0 {
+                let curElapsed = isScrubbingMedia
+                    ? Double(scrubPreviewFraction) * mediaState.duration
+                    : mediaState.interpolatedElapsed()
+                let frac = CGFloat(min(1.0, max(0.0, curElapsed / mediaState.duration)))
 
-            // Elapsed (60 FPS rolling odometer transition) & Duration labels
-            drawRollingNumeric(
-                ctx: ctx,
-                key: "media.elapsed",
-                text: formatMediaTime(curElapsed),
-                anchorX: r.scrubberTrack.minX - 6,
-                y: 9.5,
-                alignment: .right,
-                size: 9.5,
-                weight: .semibold,
-                color: isScrubbingMedia ? accent : NSColor(calibratedWhite: 0.78, alpha: 1.0),
-                animate: !isScrubbingMedia
-            )
-            drawText(formatMediaTime(mediaState.duration), at: NSPoint(x: r.scrubberTrack.maxX + 6, y: 9.5), size: 9.5, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
+                // Elapsed (60 FPS rolling odometer transition) & Duration labels
+                drawRollingNumeric(
+                    ctx: ctx,
+                    key: "media.elapsed",
+                    text: formatMediaTime(curElapsed),
+                    anchorX: r.scrubberTrack.minX - 6,
+                    y: 9.5,
+                    alignment: .right,
+                    size: 9.5,
+                    weight: .semibold,
+                    color: isScrubbingMedia ? accent : NSColor(calibratedWhite: 0.78, alpha: 1.0),
+                    animate: !isScrubbingMedia
+                )
+                drawText(formatMediaTime(mediaState.duration), at: NSPoint(x: r.scrubberTrack.maxX + 6, y: 9.5), size: 9.5, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
 
-            // Track + Filled Progress (Apple Touch Bar style progress scrubber)
-            drawRoundedBar(ctx: ctx, rect: r.scrubberTrack, fraction: frac, fillColor: accent)
+                // Track + Filled Progress (Apple Touch Bar style progress scrubber)
+                drawRoundedBar(ctx: ctx, rect: r.scrubberTrack, fraction: frac, fillColor: accent)
 
-            // Apple-style vertical pill playhead indicator at current progress
-            let thumbX = r.scrubberTrack.minX + r.scrubberTrack.width * frac
-            let thumbW: CGFloat = isScrubbingMedia ? 5.5 : 4.0
-            let thumbH: CGFloat = isScrubbingMedia ? 22.0 : 18.0
-            let thumbRect = CGRect(x: thumbX - thumbW / 2.0, y: r.scrubberTrack.midY - thumbH / 2.0, width: thumbW, height: thumbH)
-            let thumbPath = CGPath(roundedRect: thumbRect, cornerWidth: thumbW / 2.0, cornerHeight: thumbW / 2.0, transform: nil)
-            ctx.saveGState()
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.addPath(thumbPath)
-            ctx.fillPath()
-            ctx.restoreGState()
-        } else {
-            // Universal Interactive Scrub Controls: [-10s] [◄ ───●─── ►] [+10s]
-            drawMediaButton(ctx: ctx, rect: r.skipBack, symbol: "gobackward.10", pressed: mediaPressedButton == .skipBack, accent: nil)
-            drawMediaButton(ctx: ctx, rect: r.skipFwd, symbol: "goforward.10", pressed: mediaPressedButton == .skipFwd, accent: nil)
+                // Apple-style vertical pill playhead indicator at current progress
+                let thumbX = r.scrubberTrack.minX + r.scrubberTrack.width * frac
+                let thumbW: CGFloat = isScrubbingMedia ? 5.5 : 4.0
+                let thumbH: CGFloat = isScrubbingMedia ? 22.0 : 18.0
+                let thumbRect = CGRect(x: thumbX - thumbW / 2.0, y: r.scrubberTrack.midY - thumbH / 2.0, width: thumbW, height: thumbH)
+                let thumbPath = CGPath(roundedRect: thumbRect, cornerWidth: thumbW / 2.0, cornerHeight: thumbW / 2.0, transform: nil)
+                ctx.saveGState()
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.addPath(thumbPath)
+                ctx.fillPath()
+                ctx.restoreGState()
+            } else {
+                // Universal Interactive Scrub Controls: [-10s] [◄ ───●─── ►] [+10s]
+                drawMediaButton(ctx: ctx, rect: r.skipBack, symbol: "gobackward.10", pressed: mediaPressedButton == .skipBack, accent: nil)
+                drawMediaButton(ctx: ctx, rect: r.skipFwd, symbol: "goforward.10", pressed: mediaPressedButton == .skipFwd, accent: nil)
 
-            // Jog Track Background
-            let trackPath = CGPath(roundedRect: r.jogTrack, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
-            ctx.saveGState()
-            ctx.setFillColor(NSColor(calibratedWhite: 0.16, alpha: 1.0).cgColor)
-            ctx.addPath(trackPath)
-            ctx.fillPath()
+                let trackPath = CGPath(roundedRect: r.jogTrack, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
+                ctx.saveGState()
+                ctx.setFillColor(NSColor(calibratedWhite: 0.16, alpha: 1.0).cgColor)
+                ctx.addPath(trackPath)
+                ctx.fillPath()
 
-            // Center tick + Directional Fill while scrubbing
-            let midX = r.jogTrack.midX
-            let thumbX = midX + (r.jogTrack.width / 2.0 - 6.0) * jogNormalizedOffset
-            if abs(jogNormalizedOffset) > 0.02 {
-                let fillX = min(midX, thumbX)
-                let fillW = abs(thumbX - midX)
-                let fillColor = jogNormalizedOffset >= 0 ? accent : cyan
-                ctx.setFillColor(fillColor.cgColor)
-                ctx.fill(CGRect(x: fillX, y: r.jogTrack.minY, width: fillW, height: r.jogTrack.height))
-            }
+                let midX = r.jogTrack.midX
+                let thumbX = midX + (r.jogTrack.width / 2.0 - 6.0) * jogNormalizedOffset
+                if abs(jogNormalizedOffset) > 0.02 {
+                    let fillX = min(midX, thumbX)
+                    let fillW = abs(thumbX - midX)
+                    let fillColor = jogNormalizedOffset >= 0 ? accent : cyan
+                    ctx.setFillColor(fillColor.cgColor)
+                    ctx.fill(CGRect(x: fillX, y: r.jogTrack.minY, width: fillW, height: r.jogTrack.height))
+                }
 
-            // Tick marks along jog scrubber
-            ctx.setFillColor(NSColor(calibratedWhite: 0.30, alpha: 1.0).cgColor)
-            for i in 1...7 {
-                let tx = r.jogTrack.minX + r.jogTrack.width * CGFloat(i) / 8.0
-                ctx.fill(CGRect(x: tx, y: r.jogTrack.minY + 1, width: 1, height: r.jogTrack.height - 2))
-            }
+                ctx.setFillColor(NSColor(calibratedWhite: 0.30, alpha: 1.0).cgColor)
+                for i in 1...7 {
+                    let tx = r.jogTrack.minX + r.jogTrack.width * CGFloat(i) / 8.0
+                    ctx.fill(CGRect(x: tx, y: r.jogTrack.minY + 1, width: 1, height: r.jogTrack.height - 2))
+                }
 
-            // Thumb Knob
-            let thumbR: CGFloat = isScrubbingMedia ? 7.0 : 5.5
-            let thumbColor = isScrubbingMedia ? (jogNormalizedOffset >= 0 ? accent : cyan) : NSColor.white
-            ctx.setFillColor(thumbColor.cgColor)
-            ctx.fillEllipse(in: CGRect(x: thumbX - thumbR, y: r.jogTrack.midY - thumbR, width: thumbR * 2, height: thumbR * 2))
-            ctx.restoreGState()
+                let thumbR: CGFloat = isScrubbingMedia ? 7.0 : 5.5
+                let thumbColor = isScrubbingMedia ? (jogNormalizedOffset >= 0 ? accent : cyan) : NSColor.white
+                ctx.setFillColor(thumbColor.cgColor)
+                ctx.fillEllipse(in: CGRect(x: thumbX - thumbR, y: r.jogTrack.midY - thumbR, width: thumbR * 2, height: thumbR * 2))
+                ctx.restoreGState()
 
-            // Side chevrons & live scrub delta label
-            drawText("‹", at: NSPoint(x: r.jogHit.minX + 4, y: 8.0), size: 12, weight: .bold, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
-            drawTextRight("›", rightX: r.jogHit.maxX - 4, y: 8.0, size: 12, weight: .bold, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
-            if isScrubbingMedia && jogAccumulatedSec != 0 {
-                let deltaLabel = String(format: "%+ds", jogAccumulatedSec)
-                drawTextCentered(deltaLabel, centerX: r.jogTrack.midX, y: 18.0, size: 8.5, weight: .bold, color: jogAccumulatedSec > 0 ? accent : cyan, mono: true)
+                drawText("‹", at: NSPoint(x: r.jogHit.minX + 4, y: 8.0), size: 12, weight: .bold, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
+                drawTextRight("›", rightX: r.jogHit.maxX - 4, y: 8.0, size: 12, weight: .bold, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
+                if isScrubbingMedia && jogAccumulatedSec != 0 {
+                    let deltaLabel = String(format: "%+ds", jogAccumulatedSec)
+                    drawTextCentered(deltaLabel, centerX: r.jogTrack.midX, y: 18.0, size: 8.5, weight: .bold, color: jogAccumulatedSec > 0 ? accent : cyan, mono: true)
+                }
             }
         }
 
         // Close Button
-        drawMediaButton(ctx: ctx, rect: r.close, symbol: "xmark", pressed: mediaPressedButton == .close, accent: nil)
+        if dirtyRect.intersects(r.close) {
+            drawMediaButton(ctx: ctx, rect: r.close, symbol: "xmark", pressed: mediaPressedButton == .close, accent: nil)
+        }
     }
 
     private func drawMediaButton(ctx: CGContext, rect: NSRect, symbol: String, pressed: Bool, accent: NSColor?) {
@@ -3575,11 +3686,7 @@ final class CockpitView: NSView {
         let dimAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: dimColor]
         let sungAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sungColor]
         let litAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: activeLitColor]
-
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let maskOpaque = NSColor.white.withAlphaComponent(1.0).cgColor
-        let maskClear = NSColor.white.withAlphaComponent(0.0).cgColor
-        let sweepGradient = CGGradient(colorsSpace: cs, colors: [maskOpaque, maskClear] as CFArray, locations: [0, 1])
+        let sweepGradient = Self.wordSweepGradient
 
         ctx.saveGState()
         ctx.clip(to: clipRect)
@@ -3670,13 +3777,10 @@ final class CockpitView: NSView {
             }
         }
 
-        // Background-matched edge fades when panning a long word-synced line
+        // Background-matched edge fades when panning a long word-synced line (zero per-frame gradient allocations!)
         if maxScroll > 0 {
             let fadeW: CGFloat = 14.0
-            let clearBg = pillBg.withAlphaComponent(0.0).cgColor
-            let solidBg = pillBg.cgColor
-            if scrollX < maxScroll - 1.0,
-               let rightGrad = CGGradient(colorsSpace: cs, colors: [clearBg, solidBg] as CFArray, locations: [0, 1]) {
+            if scrollX < maxScroll - 1.0, let rightGrad = Self.pillFadeRightGrad {
                 ctx.drawLinearGradient(
                     rightGrad,
                     start: CGPoint(x: clipRect.maxX - fadeW, y: clipRect.midY),
@@ -3684,8 +3788,7 @@ final class CockpitView: NSView {
                     options: []
                 )
             }
-            if scrollX > 1.0,
-               let leftGrad = CGGradient(colorsSpace: cs, colors: [solidBg, clearBg] as CFArray, locations: [0, 1]) {
+            if scrollX > 1.0, let leftGrad = Self.pillFadeLeftGrad {
                 ctx.drawLinearGradient(
                     leftGrad,
                     start: CGPoint(x: clipRect.minX, y: clipRect.midY),
@@ -3725,7 +3828,7 @@ final class CockpitView: NSView {
     }
 
     private func measureTextWidth(_ text: String, size: CGFloat, weight: NSFont.Weight) -> CGFloat {
-        let font = NSFont.systemFont(ofSize: size, weight: weight)
+        let font = Self.cachedFont(size: size, weight: weight, mono: false)
         return (text as NSString).size(withAttributes: [.font: font]).width
     }
 
@@ -3745,7 +3848,7 @@ final class CockpitView: NSView {
         fadeColor: NSColor = .black,
         fadeWidth: CGFloat = 8.0
     ) {
-        let font = NSFont.systemFont(ofSize: size, weight: weight)
+        let font = Self.cachedFont(size: size, weight: weight, mono: false)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let textW = (text as NSString).size(withAttributes: attrs).width
 
@@ -3776,22 +3879,28 @@ final class CockpitView: NSView {
             (text as NSString).draw(at: NSPoint(x: clipRect.minX - offset + textW + gap, y: y), withAttributes: attrs)
         }
 
-        // Subtle background-matched edge fade on right (and left while actively scrolling)
+        // Subtle background-matched edge fade on right (and left while actively scrolling) using cached static gradients
         let fadeW: CGFloat = fadeWidth
-        let cs = CGColorSpaceCreateDeviceRGB()
-        let clearBg = fadeColor.withAlphaComponent(0.0).cgColor
-        let solidBg = fadeColor.cgColor
-        if let rightGrad = CGGradient(colorsSpace: cs, colors: [clearBg, solidBg] as CFArray, locations: [0, 1]) {
+        let rightGrad: CGGradient?
+        let leftGrad: CGGradient?
+        if fadeColor == .black {
+            rightGrad = Self.blackFadeRightGrad
+            leftGrad = Self.blackFadeLeftGrad
+        } else {
+            rightGrad = Self.pillFadeRightGrad
+            leftGrad = Self.pillFadeLeftGrad
+        }
+        if let rg = rightGrad {
             ctx.drawLinearGradient(
-                rightGrad,
+                rg,
                 start: CGPoint(x: clipRect.maxX - fadeW, y: clipRect.midY),
                 end: CGPoint(x: clipRect.maxX, y: clipRect.midY),
                 options: []
             )
         }
-        if offset > 1.0, let leftGrad = CGGradient(colorsSpace: cs, colors: [solidBg, clearBg] as CFArray, locations: [0, 1]) {
+        if offset > 1.0, let lg = leftGrad {
             ctx.drawLinearGradient(
-                leftGrad,
+                lg,
                 start: CGPoint(x: clipRect.minX, y: clipRect.midY),
                 end: CGPoint(x: clipRect.minX + fadeW, y: clipRect.midY),
                 options: []
@@ -3802,20 +3911,40 @@ final class CockpitView: NSView {
     }
 
     private func truncateText(_ text: String, maxWidth: CGFloat, size: CGFloat, weight: NSFont.Weight) -> String {
-        let font = NSFont.systemFont(ofSize: size, weight: weight)
+        let cacheKey = "\(text)|\(Int(maxWidth))|\(size)|\(weight.rawValue)"
+        if let hit = truncateCache[cacheKey] {
+            return hit
+        }
+
+        let font = Self.cachedFont(size: size, weight: weight, mono: false)
         let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let result: String
         if (text as NSString).size(withAttributes: attrs).width <= maxWidth {
-            return text
-        }
-        var s = text
-        while s.count > 1 {
-            s.removeLast()
-            let candidate = s + "…"
-            if (candidate as NSString).size(withAttributes: attrs).width <= maxWidth {
-                return candidate
+            result = text
+        } else {
+            // Binary search cuts up to 30 CoreText layout passes down to <= 5
+            let chars = Array(text)
+            var lo = 1
+            var hi = chars.count - 1
+            var best = 0
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let candidate = String(chars[0..<mid]) + "…"
+                if (candidate as NSString).size(withAttributes: attrs).width <= maxWidth {
+                    best = mid
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
             }
+            result = best > 0 ? (String(chars[0..<best]) + "…") : "…"
         }
-        return "…"
+
+        if truncateCache.count >= 128 {
+            truncateCache.removeAll(keepingCapacity: true)
+        }
+        truncateCache[cacheKey] = result
+        return result
     }
 
     private func formatMediaTime(_ seconds: Double) -> String {
@@ -3884,12 +4013,20 @@ final class CockpitView: NSView {
 
     private func drawText(_ text: String, at pt: NSPoint, size: CGFloat, weight: NSFont.Weight, color: NSColor, mono: Bool = false) {
         let font = Self.cachedFont(size: size, weight: weight, mono: mono)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            numericRoller.drawStatic(ctx: ctx, text: text, anchorX: pt.x, y: pt.y, alignment: .left, font: font, color: color)
+            return
+        }
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         (text as NSString).draw(at: pt, withAttributes: attrs)
     }
 
     private func drawTextRight(_ text: String, rightX: CGFloat, y: CGFloat, size: CGFloat, weight: NSFont.Weight, color: NSColor, mono: Bool = false) {
         let font = Self.cachedFont(size: size, weight: weight, mono: mono)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            numericRoller.drawStatic(ctx: ctx, text: text, anchorX: rightX, y: y, alignment: .right, font: font, color: color)
+            return
+        }
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let sz = (text as NSString).size(withAttributes: attrs)
         (text as NSString).draw(at: NSPoint(x: rightX - sz.width, y: y), withAttributes: attrs)
@@ -3897,6 +4034,10 @@ final class CockpitView: NSView {
 
     private func drawTextCentered(_ text: String, centerX: CGFloat, y: CGFloat, size: CGFloat, weight: NSFont.Weight, color: NSColor, mono: Bool = false) {
         let font = Self.cachedFont(size: size, weight: weight, mono: mono)
+        if let ctx = NSGraphicsContext.current?.cgContext {
+            numericRoller.drawStatic(ctx: ctx, text: text, anchorX: centerX, y: y, alignment: .center, font: font, color: color)
+            return
+        }
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
         let sz = (text as NSString).size(withAttributes: attrs)
         (text as NSString).draw(at: NSPoint(x: centerX - sz.width / 2.0, y: y), withAttributes: attrs)

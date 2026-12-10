@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CPrivateAPIs
 
 final class MemorySampler {
     let totalBytes: Double = Double(ProcessInfo.processInfo.physicalMemory)
@@ -76,32 +77,18 @@ final class MemorySampler {
         )
     }
 
+    /// Zero-fork native top-RAM process sampler using libproc (`TBReadProcessSnapshots`).
     static func fetchTopRAMProcesses(limit: Int = 3) -> [(name: String, mb: Double)] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-Aceo", "rss,comm", "-m"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard let text = String(data: data, encoding: .utf8) else { return [] }
-            var results: [(String, Double)] = []
-            for line in text.split(separator: "\n").dropFirst() {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) else { continue }
-                let kbStr = String(trimmed[..<spaceIdx])
-                let name = String(trimmed[spaceIdx...]).trimmingCharacters(in: .whitespaces)
-                if let kb = Double(kbStr), !name.isEmpty {
-                    results.append((name, kb / 1024.0))
-                    if results.count >= limit { break }
-                }
-            }
-            return results
-        } catch {
-            return []
+        let rows = TBReadProcessSnapshots()
+        var scored: [(name: String, mb: Double)] = []
+        scored.reserveCapacity(rows.count)
+        for row in rows {
+            guard let name = row["name"] as? String,
+                  let rss = (row["rss"] as? NSNumber)?.uint64Value,
+                  rss > 0 else { continue }
+            scored.append((name, Double(rss) / (1024.0 * 1024.0)))
         }
+        scored.sort { $0.mb > $1.mb }
+        return Array(scored.prefix(limit))
     }
 }

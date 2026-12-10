@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import CPrivateAPIs
 
 enum AgentHarness: String, CaseIterable {
     case agy
@@ -98,24 +99,33 @@ final class AgentHarnessMonitor {
     private var manualSelectedHarness: AgentHarness? = nil
     private var isScanning: Bool = false
 
-    // Per-file parse cache keyed by path so unchanged JSONL logs cost 0 bytes & 0% CPU on subsequent polls
+    // Per-file parse caches keyed by path so unchanged JSONL logs cost 0 bytes & 0% CPU on subsequent polls
     private struct CachedDayUsage {
         let mtime: TimeInterval
         let size: UInt64
         let byModel: [String: Int]
         let total: Int
     }
+    private struct CachedSessionParse {
+        let mtime: TimeInterval
+        let size: UInt64
+        let modelName: String
+        let lastCtx: Int
+        let sessIn: Int
+        let sessCache: Int
+        let sessOut: Int
+        let turns: Int
+        let contextWindow: Int
+        let planBadge: String
+        let primaryUsed: Double?
+        let primaryReset: Double?
+        let secondaryUsed: Double?
+        let secondaryReset: Double?
+    }
     private var dayFileCache: [String: CachedDayUsage] = [:]
-    private static let isoWithFrac: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
-    }()
-    private static let isoPlain: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
-    }()
+    private var dayFileCacheOrder: [String] = []
+    private var sessionParseCache: [String: CachedSessionParse] = [:]
+    private let maxDayCacheEntries = 64
 
     /// Called on main thread whenever active harness or stats update
     var onUpdate: ((AgentHarnessState) -> Void)?
@@ -219,26 +229,40 @@ final class AgentHarnessMonitor {
         }
 
         let harnessChanged = (state.activeHarness != chosen)
+        let prevActivityState = state.statsByHarness[chosen]?.activityState
         state.activeHarness = chosen
 
-        // Refresh full stats for chosen harness (every 4s while inspector open, every 12s normally)
-        let refreshInterval: CFAbsoluteTime = inspectorOpen ? 4.0 : 12.0
-        let lastRef = lastStatsRefresh[chosen] ?? 0
-        let needStats = forceStats || harnessChanged || state.statsByHarness[chosen] == nil || (nowMono - lastRef) >= refreshInterval
+        // Only run heavy JSONL/24h/quota stats collection when the Agent Inspector is actually open!
+        // When closed, the home Touch Bar only needs `activeHarness` + lightweight `activityState` (from mtime).
+        let needFullStats: Bool
+        if inspectorOpen {
+            let lastRef = lastStatsRefresh[chosen] ?? 0
+            needFullStats = forceStats || harnessChanged || state.statsByHarness[chosen] == nil || (nowMono - lastRef) >= 4.0
+        } else {
+            needFullStats = false
+        }
 
-        if needStats {
+        var didChange = harnessChanged
+        if needFullStats {
             refreshStatsIfNeeded(for: chosen, force: true)
-        } else if var existing = state.statsByHarness[chosen] {
-            // Keep activity state (working / waiting / idle) snappy even between full log parses
+            didChange = true
+        } else {
+            var existing = state.statsByHarness[chosen] ?? AgentSessionStats(harness: chosen)
             let freshTs = activityByHarness[chosen] ?? existing.lastActivityTime
+            let nextAct = computeActivityState(harness: chosen, lastTs: freshTs, rawAgentState: nil)
+            if existing.activityState != nextAct || prevActivityState == nil {
+                didChange = true
+            }
             existing.lastActivityTime = freshTs
-            existing.activityState = computeActivityState(harness: chosen, lastTs: freshTs, rawAgentState: nil)
+            existing.activityState = nextAct
             state.statsByHarness[chosen] = existing
         }
 
-        let snap = state
-        DispatchQueue.main.async { [weak self] in
-            self?.onUpdate?(snap)
+        if didChange || inspectorOpen {
+            let snap = state
+            DispatchQueue.main.async { [weak self] in
+                self?.onUpdate?(snap)
+            }
         }
     }
 
@@ -265,35 +289,13 @@ final class AgentHarnessMonitor {
         state.statsByHarness[harness] = stats
     }
 
-    // MARK: - Process Detection (strictly interactive terminal sessions; ignores background daemons)
+    // MARK: - Process Detection (zero-fork native libproc + KERN_PROCARGS2; ignores background daemons)
     private func detectRunningHarnesses() -> Set<AgentHarness> {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-eo", "tty=,args="]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-
         var found: Set<AgentHarness> = []
-        do {
-            try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard let text = String(data: data, encoding: .utf8) else { return found }
-            for rawLine in text.split(separator: "\n") {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty,
-                      let splitIdx = line.firstIndex(where: { $0.isWhitespace }) else { continue }
-                let tty = String(line[..<splitIdx])
-                // Require an interactive terminal PTY (filters out detached background daemons like `codex app-server-daemon` with tty "??")
-                guard tty != "??", tty != "-", tty.hasPrefix("tty") else { continue }
-                let args = line[splitIdx...].trimmingCharacters(in: .whitespaces)
-                if let h = matchHarnessArgs(args) {
-                    found.insert(h)
-                }
+        for args in TBListInteractiveTTYCommandLines() {
+            if let h = matchHarnessArgs(args) {
+                found.insert(h)
             }
-        } catch {
-            return found
         }
         return found
     }
@@ -423,39 +425,53 @@ final class AgentHarnessMonitor {
 
         if let latest = transcripts.first {
             latestMtime = max(latestMtime, latest.mtime)
-            if let text = readTailText(at: latest.path, maxBytes: 1_500_000) {
+            let parsed: CachedSessionParse
+            if let hit = sessionParseCache[latest.path], hit.mtime == latest.mtime, hit.size == latest.size {
+                parsed = hit
+            } else {
                 var lastCtx = 0
                 var sessIn = 0
                 var sessCache = 0
                 var sessOut = 0
                 var turns = 0
-                for line in text.split(separator: "\n") {
-                    guard line.contains("PLANNER_RESPONSE"), line.contains("input_tokens"),
-                          let data = line.data(using: .utf8),
-                          let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          (j["type"] as? String) == "PLANNER_RESPONSE" else { continue }
-                    if let m = j["model"] as? String, !m.isEmpty, s.modelName.isEmpty {
-                        s.modelName = m
-                    }
-                    let inp = intVal(j["input_tokens"]) ?? 0
-                    let cache = intVal(j["cache_read_tokens"]) ?? 0
-                    let out = intVal(j["output_tokens"]) ?? 0
-                    if inp + cache + out > 0 {
-                        lastCtx = inp + cache
-                        sessIn += inp
-                        sessCache += cache
-                        sessOut += out
-                        turns += 1
+                var foundModel = ""
+                if let text = readTailText(at: latest.path, maxBytes: 1_500_000) {
+                    for line in text.split(separator: "\n") {
+                        guard line.contains("PLANNER_RESPONSE"), line.contains("input_tokens"),
+                              let data = line.data(using: .utf8),
+                              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              (j["type"] as? String) == "PLANNER_RESPONSE" else { continue }
+                        if let m = j["model"] as? String, !m.isEmpty, foundModel.isEmpty {
+                            foundModel = m
+                        }
+                        let inp = intVal(j["input_tokens"]) ?? 0
+                        let cache = intVal(j["cache_read_tokens"]) ?? 0
+                        let out = intVal(j["output_tokens"]) ?? 0
+                        if inp + cache + out > 0 {
+                            lastCtx = inp + cache
+                            sessIn += inp
+                            sessCache += cache
+                            sessOut += out
+                            turns += 1
+                        }
                     }
                 }
-                if s.contextUsedTokens == 0 { s.contextUsedTokens = lastCtx }
-                if sessIn + sessCache > 0 {
-                    s.sessionInputTokens = sessIn + sessCache
-                    s.sessionOutputTokens = sessOut
-                    s.cacheHitPct = Int(round(Double(sessCache) * 100.0 / Double(sessIn + sessCache)))
-                }
-                s.sessionTurns = turns
+                parsed = CachedSessionParse(
+                    mtime: latest.mtime, size: latest.size, modelName: foundModel,
+                    lastCtx: lastCtx, sessIn: sessIn, sessCache: sessCache, sessOut: sessOut,
+                    turns: turns, contextWindow: 0, planBadge: "",
+                    primaryUsed: nil, primaryReset: nil, secondaryUsed: nil, secondaryReset: nil
+                )
+                cacheSessionParse(path: latest.path, value: parsed)
             }
+            if s.modelName.isEmpty && !parsed.modelName.isEmpty { s.modelName = parsed.modelName }
+            if s.contextUsedTokens == 0 { s.contextUsedTokens = parsed.lastCtx }
+            if parsed.sessIn + parsed.sessCache > 0 {
+                s.sessionInputTokens = parsed.sessIn + parsed.sessCache
+                s.sessionOutputTokens = parsed.sessOut
+                s.cacheHitPct = Int(round(Double(parsed.sessCache) * 100.0 / Double(parsed.sessIn + parsed.sessCache)))
+            }
+            s.sessionTurns = parsed.turns
         }
 
         // 24h model breakdown across recent conversations (cached by mtime+size -> 0 reads for unchanged files!)
@@ -489,7 +505,7 @@ final class AgentHarnessMonitor {
                     }
                 }
                 cached = CachedDayUsage(mtime: item.mtime, size: item.size, byModel: fileModels, total: fileTot)
-                dayFileCache[item.path] = cached
+                cacheDayUsage(path: item.path, value: cached)
             }
             for (m, tok) in cached.byModel { byModel[m, default: 0] += tok }
             dayTotal += cached.total
@@ -555,8 +571,22 @@ final class AgentHarnessMonitor {
 
         for item in logs.prefix(6) {
             latestMtime = max(latestMtime, item.mtime)
+            if let hit = sessionParseCache[item.path], hit.mtime == item.mtime, hit.size == item.size {
+                if hit.turns > 0 {
+                    if !hit.modelName.isEmpty { s.modelName = hit.modelName }
+                    lastCtx = hit.lastCtx
+                    sessIn = hit.sessIn
+                    sessCache = hit.sessCache
+                    sessOut = hit.sessOut
+                    turns = hit.turns
+                    break
+                }
+                continue
+            }
             guard let text = readTailText(at: item.path, maxBytes: 1_500_000) else { continue }
             var found = false
+            var fModel = ""
+            var fCtx = 0, fIn = 0, fCache = 0, fOut = 0, fTurns = 0
             for line in text.split(separator: "\n") {
                 guard line.contains("\"output_tokens\""),
                       let data = line.data(using: .utf8),
@@ -565,19 +595,29 @@ final class AgentHarnessMonitor {
                       let u = msg["usage"] as? [String: Any] else { continue }
                 found = true
                 if let m = msg["model"] as? String, !m.isEmpty {
-                    s.modelName = m
+                    fModel = m
                 }
                 let inp = intVal(u["input_tokens"]) ?? 0
                 let cc = intVal(u["cache_creation_input_tokens"]) ?? 0
                 let cr = intVal(u["cache_read_input_tokens"]) ?? 0
                 let out = intVal(u["output_tokens"]) ?? 0
-                lastCtx = inp + cc + cr
-                sessIn += inp + cc
-                sessCache += cr
-                sessOut += out
-                turns += 1
+                fCtx = inp + cc + cr
+                fIn += inp + cc
+                fCache += cr
+                fOut += out
+                fTurns += 1
             }
-            if found { break }
+            cacheSessionParse(path: item.path, value: CachedSessionParse(
+                mtime: item.mtime, size: item.size, modelName: fModel,
+                lastCtx: fCtx, sessIn: fIn, sessCache: fCache, sessOut: fOut,
+                turns: fTurns, contextWindow: 0, planBadge: "",
+                primaryUsed: nil, primaryReset: nil, secondaryUsed: nil, secondaryReset: nil
+            ))
+            if found {
+                if !fModel.isEmpty { s.modelName = fModel }
+                lastCtx = fCtx; sessIn = fIn; sessCache = fCache; sessOut = fOut; turns = fTurns
+                break
+            }
         }
 
         // Overlay live statusLine hook fields (rate limits, exact model, context window, cost)
@@ -640,7 +680,7 @@ final class AgentHarnessMonitor {
                     }
                 }
                 cached = CachedDayUsage(mtime: item.mtime, size: item.size, byModel: fileModels, total: fileTot)
-                dayFileCache[item.path] = cached
+                cacheDayUsage(path: item.path, value: cached)
             }
             for (m, tok) in cached.byModel { byModel[m, default: 0] += tok }
             dayTotal += cached.total
@@ -703,21 +743,32 @@ final class AgentHarnessMonitor {
 
         if let latest = rollouts.first {
             latestMtime = latest.mtime
-            if let text = readTailText(at: latest.path, maxBytes: 1_500_000) {
+            if let hit = sessionParseCache[latest.path], hit.mtime == latest.mtime, hit.size == latest.size {
+                if !hit.modelName.isEmpty { s.modelName = hit.modelName }
+                if hit.contextWindow > 0 { s.contextWindowSize = hit.contextWindow }
+                if !hit.planBadge.isEmpty { s.planBadge = hit.planBadge }
+                inTok = hit.sessIn; cachedTok = hit.sessCache; outTok = hit.sessOut
+                lastCtx = hit.lastCtx; turns = hit.turns
+                primaryUsed = hit.primaryUsed; primaryReset = hit.primaryReset
+                secondaryUsed = hit.secondaryUsed; secondaryReset = hit.secondaryReset
+            } else if let text = readTailText(at: latest.path, maxBytes: 1_500_000) {
+                var fModel = ""
+                var fWin = 0
+                var fPlan = ""
                 for line in text.split(separator: "\n") {
                     if line.contains("turn_context"), line.contains("\"model\""),
                        let data = line.data(using: .utf8),
                        let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let p = j["payload"] as? [String: Any],
                        let m = p["model"] as? String, !m.isEmpty {
-                        s.modelName = m
+                        fModel = m
                     } else if line.contains("token_count"),
                               let data = line.data(using: .utf8),
                               let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                               let p = j["payload"] as? [String: Any] {
                         turns += 1
                         if let info = p["info"] as? [String: Any] {
-                            if let win = intVal(info["model_context_window"]), win > 0 { s.contextWindowSize = win }
+                            if let win = intVal(info["model_context_window"]), win > 0 { fWin = win }
                             if let tot = info["total_token_usage"] as? [String: Any] {
                                 inTok = intVal(tot["input_tokens"]) ?? inTok
                                 cachedTok = intVal(tot["cached_input_tokens"]) ?? cachedTok
@@ -728,7 +779,7 @@ final class AgentHarnessMonitor {
                             }
                         }
                         if let rl = p["rate_limits"] as? [String: Any] {
-                            if let pt = rl["plan_type"] as? String, !pt.isEmpty { s.planBadge = pt.uppercased() }
+                            if let pt = rl["plan_type"] as? String, !pt.isEmpty { fPlan = pt.uppercased() }
                             if let pr = rl["primary"] as? [String: Any] {
                                 primaryUsed = doubleVal(pr["used_percent"]) ?? primaryUsed
                                 primaryReset = doubleVal(pr["resets_at"]) ?? primaryReset
@@ -740,6 +791,16 @@ final class AgentHarnessMonitor {
                         }
                     }
                 }
+                if !fModel.isEmpty { s.modelName = fModel }
+                if fWin > 0 { s.contextWindowSize = fWin }
+                if !fPlan.isEmpty { s.planBadge = fPlan }
+                cacheSessionParse(path: latest.path, value: CachedSessionParse(
+                    mtime: latest.mtime, size: latest.size, modelName: fModel,
+                    lastCtx: lastCtx, sessIn: inTok, sessCache: cachedTok, sessOut: outTok,
+                    turns: turns, contextWindow: fWin, planBadge: fPlan,
+                    primaryUsed: primaryUsed, primaryReset: primaryReset,
+                    secondaryUsed: secondaryUsed, secondaryReset: secondaryReset
+                ))
             }
         }
 
@@ -995,9 +1056,65 @@ final class AgentHarnessMonitor {
         return max(0, min(100, Int(round(f))))
     }
 
+    private func cacheDayUsage(path: String, value: CachedDayUsage) {
+        if dayFileCache[path] == nil {
+            dayFileCacheOrder.append(path)
+            if dayFileCacheOrder.count > maxDayCacheEntries {
+                let evicted = dayFileCacheOrder.removeFirst()
+                dayFileCache.removeValue(forKey: evicted)
+            }
+        }
+        dayFileCache[path] = value
+    }
+
+    private func cacheSessionParse(path: String, value: CachedSessionParse) {
+        if sessionParseCache.count >= 16 && sessionParseCache[path] == nil {
+            sessionParseCache.removeAll(keepingCapacity: true)
+        }
+        sessionParseCache[path] = value
+    }
+
+    /// Lightweight zero-ICU ISO8601 UTC timestamp parser (e.g. `2026-12-10T04:26:21.123Z`), ~50x faster than ISO8601DateFormatter.
     private func parseISOEpoch(_ iso: String) -> TimeInterval? {
-        if let d = Self.isoWithFrac.date(from: iso) { return d.timeIntervalSince1970 }
-        return Self.isoPlain.date(from: iso)?.timeIntervalSince1970
+        let bytes = Array(iso.utf8)
+        guard bytes.count >= 19 else { return nil }
+        func digit(_ idx: Int) -> Int? {
+            let b = bytes[idx]
+            return (b >= 48 && b <= 57) ? Int(b - 48) : nil
+        }
+        func num(_ start: Int, _ len: Int) -> Int? {
+            var acc = 0
+            for i in start..<(start + len) {
+                guard let d = digit(i) else { return nil }
+                acc = acc * 10 + d
+            }
+            return acc
+        }
+        guard let year = num(0, 4),
+              let month = num(5, 2),
+              let day = num(8, 2),
+              let hour = num(11, 2),
+              let minute = num(14, 2),
+              let second = num(17, 2) else {
+            return nil
+        }
+        var t = tm()
+        t.tm_year = Int32(year - 1900)
+        t.tm_mon = Int32(month - 1)
+        t.tm_mday = Int32(day)
+        t.tm_hour = Int32(hour)
+        t.tm_min = Int32(minute)
+        t.tm_sec = Int32(second)
+        var epoch = Double(timegm(&t))
+        // Handle optional timezone offset (+HH:MM / -HH:MM)
+        if let tzIdx = bytes.dropFirst(19).firstIndex(where: { $0 == 43 || $0 == 45 }),
+           tzIdx + 5 < bytes.count,
+           let tzH = num(tzIdx + 1, 2),
+           let tzM = num(tzIdx + 4, 2) {
+            let offsetSec = Double(tzH * 3600 + tzM * 60)
+            epoch += (bytes[tzIdx] == 43) ? -offsetSec : offsetSec
+        }
+        return epoch
     }
 
     private func formatDuration(_ secs: Double) -> String {

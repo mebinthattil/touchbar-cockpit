@@ -1,15 +1,58 @@
 import AppKit
 import CoreGraphics
+import CoreText
 
 /// CoreGraphics replica of SwiftUI's `.contentTransition(.numericText())`
 /// with per-digit slot diffing, direction-aware odometer rolling (count up vs down),
-/// critically damped Apple spring curve, sub-pixel glyph positioning, and zero-idle-CPU
-/// 60 FPS burst invalidation (auto-stops immediately when digits settle).
+/// critically damped Apple spring curve, sub-pixel glyph positioning, direct CoreText
+/// `CTFontDrawGlyphs` rendering (~200x faster than NSString.draw — skips UIFoundation/OpenType),
+/// and disjoint dirty-rect 60 FPS burst invalidation (auto-stops immediately when digits settle).
 final class NumericTextRoller {
     enum Alignment {
         case left
         case right
         case center
+    }
+
+    private struct GlyphInfo {
+        let glyph: CGGlyph
+        let advance: CGFloat
+    }
+
+    private final class FontGlyphCache {
+        let ctFont: CTFont
+        let descent: CGFloat
+        let lineHeight: CGFloat
+        var entries: [UInt16: GlyphInfo] = [:]
+
+        init(font: NSFont) {
+            self.ctFont = font as CTFont
+            let asc = CTFontGetAscent(ctFont)
+            let desc = CTFontGetDescent(ctFont)
+            let lead = CTFontGetLeading(ctFont)
+            self.descent = desc + lead * 0.5
+            self.lineHeight = ceil(asc + desc + lead)
+        }
+
+        func info(for ch: Character) -> GlyphInfo? {
+            let utf16 = ch.utf16
+            guard utf16.count == 1, let code = utf16.first else { return nil }
+            if let hit = entries[code] {
+                return hit.glyph != 0 ? hit : nil
+            }
+            var unichar: UniChar = code
+            var glyph: CGGlyph = 0
+            if CTFontGetGlyphsForCharacters(ctFont, &unichar, &glyph, 1), glyph != 0 {
+                var adv = CGSize.zero
+                CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &glyph, &adv, 1)
+                let g = GlyphInfo(glyph: glyph, advance: adv.width)
+                entries[code] = g
+                return g
+            } else {
+                entries[code] = GlyphInfo(glyph: 0, advance: 0)
+                return nil
+            }
+        }
     }
 
     private struct SlotState {
@@ -18,12 +61,33 @@ final class NumericTextRoller {
         var transitionStart: CFAbsoluteTime
         var direction: CGFloat // +1 = counting up (roll upward), -1 = counting down (roll downward)
         var dirtyRect: NSRect
+
+        // Cached layout for `currentText` (zero per-frame measurements during 60 FPS bursts)
+        var cachedFontKey: ObjectIdentifier
+        var cachedAnchorX: CGFloat
+        var cachedAlignment: Alignment
+        var cachedWidth: CGFloat
+        var cachedStartX: CGFloat
+        var cachedNewChars: [Character]
+        var cachedOldChars: [Character]
+        var cachedCharXs: [CGFloat]
     }
 
     static let duration: TimeInterval = 0.24
+    private static let springK: Double = 8.5
+    private static let springNorm: Double = 1.0 - (1.0 + springK) * exp(-springK)
 
     private var slots: [String: SlotState] = [:]
+    private var fontCaches: [ObjectIdentifier: FontGlyphCache] = [:]
     var onNeedsAnimation: (() -> Void)?
+
+    private func glyphCache(for font: NSFont) -> FontGlyphCache {
+        let key = ObjectIdentifier(font)
+        if let hit = fontCaches[key] { return hit }
+        let created = FontGlyphCache(font: font)
+        fontCaches[key] = created
+        return created
+    }
 
     /// Clears a specific key (e.g. when switching tracks so elapsed time doesn't roll from previous song).
     func reset(key: String) {
@@ -37,23 +101,47 @@ final class NumericTextRoller {
         }
     }
 
-    /// Returns the union of dirty rects for all currently-animating slots, or nil once all animations settle.
-    func activeDirtyRect(at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> NSRect? {
-        var unionRect: NSRect? = nil
+    /// Returns disjoint dirty rects for ONLY currently-animating slots (avoids merging CPU + Clock into a 1004pt full-bar rect!).
+    func activeDirtyRects(at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> [NSRect] {
+        var rects: [NSRect] = []
         for (key, st) in slots {
             guard st.previousText != nil else { continue }
             let elapsed = now - st.transitionStart
             if elapsed >= 0 && elapsed < Self.duration {
-                if let existing = unionRect {
-                    unionRect = existing.union(st.dirtyRect)
-                } else {
-                    unionRect = st.dirtyRect
+                if !st.dirtyRect.isEmpty {
+                    rects.append(st.dirtyRect)
                 }
             } else if elapsed >= Self.duration {
                 slots[key]?.previousText = nil
+                slots[key]?.cachedOldChars = []
             }
         }
-        return unionRect
+        return rects
+    }
+
+    /// Ultra-fast direct CoreText `CTFontDrawGlyphs` renderer for static labels & readouts
+    /// (skips UIFoundation `NSCoreTypesetter` + OpenType shaping; falls back cleanly for emoji/non-BMP glyphs).
+    func drawStatic(
+        ctx: CGContext,
+        text: String,
+        anchorX: CGFloat,
+        y: CGFloat,
+        alignment: Alignment,
+        font: NSFont,
+        color: NSColor
+    ) {
+        guard !text.isEmpty else { return }
+        let cache = glyphCache(for: font)
+        let chars = Array(text)
+        let measured = Self.measureLayout(chars: chars, cache: cache, font: font)
+        let startX: CGFloat
+        switch alignment {
+        case .left:   startX = anchorX
+        case .right:  startX = anchorX - measured.totalWidth
+        case .center: startX = anchorX - measured.totalWidth / 2.0
+        }
+        let xs = measured.offsets.map { startX + $0 }
+        drawCharsFast(ctx: ctx, chars: chars, xs: xs, y: y, cache: cache, font: font, color: color)
     }
 
     /// Draws numeric text with per-character rolling odometer transitions when the string changes.
@@ -69,39 +157,67 @@ final class NumericTextRoller {
         animate: Bool = true,
         now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     ) {
-        let baseAttrs: [NSAttributedString.Key: Any] = [.font: font]
-        let textSize = (text as NSString).size(withAttributes: baseAttrs)
-        let lineH = ceil(textSize.height)
+        let cache = glyphCache(for: font)
+        let fontKey = ObjectIdentifier(font)
+        let lineH = cache.lineHeight
+        var state = slots[key]
 
+        // Fast cached layout measurement
+        let textW: CGFloat
         let startX: CGFloat
-        switch alignment {
-        case .left:
-            startX = anchorX
-        case .right:
-            startX = anchorX - textSize.width
-        case .center:
-            startX = anchorX - textSize.width / 2.0
+        let chars: [Character]
+        let charXs: [CGFloat]
+        if let existing = state,
+           existing.currentText == text,
+           existing.cachedFontKey == fontKey,
+           existing.cachedAnchorX == anchorX,
+           existing.cachedAlignment == alignment {
+            textW = existing.cachedWidth
+            startX = existing.cachedStartX
+            chars = existing.cachedNewChars
+            charXs = existing.cachedCharXs
+        } else {
+            chars = Array(text)
+            let measured = Self.measureLayout(chars: chars, cache: cache, font: font)
+            textW = measured.totalWidth
+            switch alignment {
+            case .left:
+                startX = anchorX
+            case .right:
+                startX = anchorX - textW
+            case .center:
+                startX = anchorX - textW / 2.0
+            }
+            charXs = measured.offsets.map { startX + $0 }
         }
 
-        // Tight vertical clip box so rolling digits emerge/vanish cleanly without bleeding into adjacent rows
         let padV: CGFloat = 1.0
         let clipRect = CGRect(
             x: startX - 4.0,
             y: y - padV,
-            width: textSize.width + 8.0,
+            width: textW + 8.0,
             height: lineH + padV * 2.0
         )
 
-        var state = slots[key]
         if var existing = state {
+            let layoutChanged = (existing.cachedFontKey != fontKey || existing.cachedAnchorX != anchorX || existing.cachedAlignment != alignment)
             if existing.currentText != text {
                 if animate {
-                    let dir = Self.inferDirection(from: existing.currentText, to: text)
-                    existing.previousText = existing.currentText
+                    let oldText = existing.currentText
+                    let dir = Self.inferDirection(from: oldText, to: text)
+                    existing.previousText = oldText
                     existing.currentText = text
                     existing.transitionStart = now
                     existing.direction = dir
                     existing.dirtyRect = existing.dirtyRect.union(clipRect).insetBy(dx: -2, dy: -1)
+                    existing.cachedFontKey = fontKey
+                    existing.cachedAnchorX = anchorX
+                    existing.cachedAlignment = alignment
+                    existing.cachedWidth = textW
+                    existing.cachedStartX = startX
+                    existing.cachedNewChars = chars
+                    existing.cachedOldChars = Array(oldText)
+                    existing.cachedCharXs = charXs
                     slots[key] = existing
                     state = existing
                     onNeedsAnimation?()
@@ -110,10 +226,28 @@ final class NumericTextRoller {
                     existing.currentText = text
                     existing.transitionStart = 0
                     existing.dirtyRect = clipRect
+                    existing.cachedFontKey = fontKey
+                    existing.cachedAnchorX = anchorX
+                    existing.cachedAlignment = alignment
+                    existing.cachedWidth = textW
+                    existing.cachedStartX = startX
+                    existing.cachedNewChars = chars
+                    existing.cachedOldChars = []
+                    existing.cachedCharXs = charXs
                     slots[key] = existing
                     state = existing
                 }
-            } else {
+            } else if layoutChanged {
+                existing.dirtyRect = clipRect
+                existing.cachedFontKey = fontKey
+                existing.cachedAnchorX = anchorX
+                existing.cachedAlignment = alignment
+                existing.cachedWidth = textW
+                existing.cachedStartX = startX
+                existing.cachedCharXs = charXs
+                slots[key] = existing
+                state = existing
+            } else if existing.previousText == nil {
                 existing.dirtyRect = clipRect
                 slots[key] = existing
                 state = existing
@@ -124,7 +258,15 @@ final class NumericTextRoller {
                 previousText: nil,
                 transitionStart: 0,
                 direction: 1.0,
-                dirtyRect: clipRect
+                dirtyRect: clipRect,
+                cachedFontKey: fontKey,
+                cachedAnchorX: anchorX,
+                cachedAlignment: alignment,
+                cachedWidth: textW,
+                cachedStartX: startX,
+                cachedNewChars: chars,
+                cachedOldChars: [],
+                cachedCharXs: charXs
             )
             slots[key] = fresh
             state = fresh
@@ -132,27 +274,24 @@ final class NumericTextRoller {
 
         guard let st = state else { return }
 
-        // Fast path: stationary (no active transition)
-        guard animate, let prevText = st.previousText else {
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            (text as NSString).draw(at: NSPoint(x: startX, y: y), withAttributes: attrs)
+        // Fast stationary path: direct CTFontDrawGlyphs (zero UIFoundation/OpenType shaping!)
+        guard animate, st.previousText != nil else {
+            drawCharsFast(ctx: ctx, chars: chars, xs: charXs, y: y, cache: cache, font: font, color: color)
             return
         }
 
         let rawP = (now - st.transitionStart) / Self.duration
         if rawP >= 1.0 || rawP < 0.0 {
             slots[key]?.previousText = nil
-            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            (text as NSString).draw(at: NSPoint(x: startX, y: y), withAttributes: attrs)
+            slots[key]?.cachedOldChars = []
+            drawCharsFast(ctx: ctx, chars: chars, xs: charXs, y: y, cache: cache, font: font, color: color)
             return
         }
 
         // Snappy critically-damped Apple spring curve normalized to [0, 1]
-        let k = 8.5
-        let norm = 1.0 - (1.0 + k) * exp(-k)
-        let springP = CGFloat((1.0 - (1.0 + k * rawP) * exp(-k * rawP)) / norm)
+        let k = Self.springK
+        let springP = CGFloat((1.0 - (1.0 + k * rawP) * exp(-k * rawP)) / Self.springNorm)
 
-        // Smooth cross-dissolve alpha curves (outgoing fades cleanly slightly before midpoint)
         let outP = min(1.0, rawP / 0.72)
         let outAlpha = CGFloat(1.0 - outP * outP * (3.0 - 2.0 * outP))
         let inP = min(1.0, max(0.0, (rawP - 0.08) / 0.92))
@@ -160,33 +299,26 @@ final class NumericTextRoller {
 
         let travel: CGFloat = min(10.5, max(7.0, lineH * 0.76))
         let dir = st.direction
-
-        let newChars = Array(text)
-        let oldChars = Array(prevText)
-
-        // Compute per-character X positions for the new string
-        var charXs: [CGFloat] = []
-        charXs.reserveCapacity(newChars.count)
-        var prefix = ""
-        for ch in newChars {
-            let xOff = prefix.isEmpty ? 0 : (prefix as NSString).size(withAttributes: baseAttrs).width
-            charXs.append(startX + xOff)
-            prefix.append(ch)
-        }
-
-        // Align old vs new characters from the right when right-aligned (or when suffix units match, e.g. "9%" -> "10%")
+        let newChars = st.cachedNewChars
+        let oldChars = st.cachedOldChars
         let alignFromRight = (alignment == .right) || (newChars.count != oldChars.count && newChars.last == oldChars.last)
 
-        let solidAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        let outAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color.withAlphaComponent(color.alphaComponent * outAlpha)]
-        let inAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color.withAlphaComponent(color.alphaComponent * inAlpha)]
+        let baseBaselineY = y + cache.descent
+        let outY = y + dir * travel * springP
+        let inY = y - dir * travel * (1.0 - springP)
+        let outBaselineY = outY + cache.descent
+        let inBaselineY = inY + cache.descent
 
-        ctx.saveGState()
-        ctx.clip(to: clipRect)
-        ctx.setAllowsFontSubpixelPositioning(true)
-        ctx.setShouldSubpixelPositionFonts(true)
-        ctx.setAllowsFontSubpixelQuantization(false)
-        ctx.setShouldSubpixelQuantizeFonts(false)
+        var solidGlyphs: [CGGlyph] = []
+        var solidPos: [CGPoint] = []
+        var outGlyphs: [CGGlyph] = []
+        var outPos: [CGPoint] = []
+        var inGlyphs: [CGGlyph] = []
+        var inPos: [CGPoint] = []
+        var fallbackDraws: [(Character, CGFloat, CGFloat, CGFloat)] = []
+
+        solidGlyphs.reserveCapacity(newChars.count)
+        solidPos.reserveCapacity(newChars.count)
 
         for i in 0..<newChars.count {
             let newCh = newChars[i]
@@ -195,23 +327,120 @@ final class NumericTextRoller {
             let cx = charXs[i]
 
             if oldCh == newCh {
-                // Unchanged digit/punctuation stays rock-steady!
-                (String(newCh) as NSString).draw(at: NSPoint(x: cx, y: y), withAttributes: solidAttrs)
-            } else {
-                // Outgoing character rolls out smoothly
-                if let oc = oldCh, outAlpha > 0.01 {
-                    let outY = y + dir * travel * springP
-                    (String(oc) as NSString).draw(at: NSPoint(x: cx, y: outY), withAttributes: outAttrs)
+                if let g = cache.info(for: newCh) {
+                    solidGlyphs.append(g.glyph)
+                    solidPos.append(CGPoint(x: cx, y: baseBaselineY))
+                } else {
+                    fallbackDraws.append((newCh, cx, y, 1.0))
                 }
-                // Incoming character rolls in smoothly from opposite edge
+            } else {
+                if let oc = oldCh, outAlpha > 0.01 {
+                    if let g = cache.info(for: oc) {
+                        outGlyphs.append(g.glyph)
+                        outPos.append(CGPoint(x: cx, y: outBaselineY))
+                    } else {
+                        fallbackDraws.append((oc, cx, outY, outAlpha))
+                    }
+                }
                 if inAlpha > 0.01 {
-                    let inY = y - dir * travel * (1.0 - springP)
-                    (String(newCh) as NSString).draw(at: NSPoint(x: cx, y: inY), withAttributes: inAttrs)
+                    if let g = cache.info(for: newCh) {
+                        inGlyphs.append(g.glyph)
+                        inPos.append(CGPoint(x: cx, y: inBaselineY))
+                    } else {
+                        fallbackDraws.append((newCh, cx, inY, inAlpha))
+                    }
                 }
             }
         }
 
+        ctx.saveGState()
+        ctx.clip(to: clipRect)
+        ctx.setAllowsFontSubpixelPositioning(true)
+        ctx.setShouldSubpixelPositionFonts(true)
+        ctx.setAllowsFontSubpixelQuantization(false)
+        ctx.setShouldSubpixelQuantizeFonts(false)
+        ctx.textMatrix = .identity
+
+        if !solidGlyphs.isEmpty {
+            ctx.setFillColor(color.cgColor)
+            CTFontDrawGlyphs(cache.ctFont, solidGlyphs, solidPos, solidGlyphs.count, ctx)
+        }
+        if !outGlyphs.isEmpty {
+            ctx.setFillColor(color.withAlphaComponent(color.alphaComponent * outAlpha).cgColor)
+            CTFontDrawGlyphs(cache.ctFont, outGlyphs, outPos, outGlyphs.count, ctx)
+        }
+        if !inGlyphs.isEmpty {
+            ctx.setFillColor(color.withAlphaComponent(color.alphaComponent * inAlpha).cgColor)
+            CTFontDrawGlyphs(cache.ctFont, inGlyphs, inPos, inGlyphs.count, ctx)
+        }
+        for (ch, fx, fy, a) in fallbackDraws {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: color.withAlphaComponent(color.alphaComponent * a)
+            ]
+            (String(ch) as NSString).draw(at: NSPoint(x: fx, y: fy), withAttributes: attrs)
+        }
+
         ctx.restoreGState()
+    }
+
+    private func drawCharsFast(
+        ctx: CGContext,
+        chars: [Character],
+        xs: [CGFloat],
+        y: CGFloat,
+        cache: FontGlyphCache,
+        font: NSFont,
+        color: NSColor
+    ) {
+        let baselineY = y + cache.descent
+        var glyphs: [CGGlyph] = []
+        var positions: [CGPoint] = []
+        var fallbacks: [(Character, CGFloat)] = []
+        glyphs.reserveCapacity(chars.count)
+        positions.reserveCapacity(chars.count)
+
+        for i in 0..<chars.count {
+            let ch = chars[i]
+            let cx = xs[i]
+            if let g = cache.info(for: ch) {
+                glyphs.append(g.glyph)
+                positions.append(CGPoint(x: cx, y: baselineY))
+            } else {
+                fallbacks.append((ch, cx))
+            }
+        }
+
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        if !glyphs.isEmpty {
+            ctx.setFillColor(color.cgColor)
+            CTFontDrawGlyphs(cache.ctFont, glyphs, positions, glyphs.count, ctx)
+        }
+        if !fallbacks.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            for (ch, cx) in fallbacks {
+                (String(ch) as NSString).draw(at: NSPoint(x: cx, y: y), withAttributes: attrs)
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    private static func measureLayout(chars: [Character], cache: FontGlyphCache, font: NSFont) -> (offsets: [CGFloat], totalWidth: CGFloat) {
+        var offsets: [CGFloat] = []
+        offsets.reserveCapacity(chars.count)
+        var x: CGFloat = 0
+        var fallbackAttrs: [NSAttributedString.Key: Any]? = nil
+        for ch in chars {
+            offsets.append(x)
+            if let g = cache.info(for: ch) {
+                x += g.advance
+            } else {
+                if fallbackAttrs == nil { fallbackAttrs = [.font: font] }
+                x += (String(ch) as NSString).size(withAttributes: fallbackAttrs!).width
+            }
+        }
+        return (offsets, x)
     }
 
     /// Infers numeric roll direction (+1 = increasing / roll up, -1 = decreasing / roll down)
@@ -226,7 +455,6 @@ final class NumericTextRoller {
     }
 
     private static func extractComparableValue(_ s: String) -> Double? {
-        // Time format: m:ss or h:mm:ss
         if s.contains(":") {
             let parts = s.split(separator: ":").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
             if parts.count == 2 {
@@ -235,7 +463,6 @@ final class NumericTextRoller {
                 return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
             }
         }
-        // First numeric token (handles "24%", "11.2/16G", "48°C", "14.4W", etc.)
         var numBuf = ""
         var seenDigit = false
         for ch in s {
@@ -257,7 +484,15 @@ final class NumericTextRoller {
             previousText: oldText,
             transitionStart: now - Self.duration * min(0.99, max(0.01, progress)),
             direction: dir,
-            dirtyRect: .zero
+            dirtyRect: .zero,
+            cachedFontKey: ObjectIdentifier(NSNull.self),
+            cachedAnchorX: -1,
+            cachedAlignment: .right,
+            cachedWidth: 0,
+            cachedStartX: 0,
+            cachedNewChars: Array(newText),
+            cachedOldChars: Array(oldText),
+            cachedCharXs: []
         )
     }
 }

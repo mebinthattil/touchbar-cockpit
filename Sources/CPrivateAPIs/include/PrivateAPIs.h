@@ -75,6 +75,13 @@ typedef struct {
 
 TBSMCPowerInfo TBReadSMCPowerInfo(void);
 
+// MARK: - Zero-Fork Native Process Inspection (libproc + KERN_PROCARGS2)
+/// Returns command-line strings for processes attached to an interactive TTY (excludes background daemons).
+NSArray<NSString *> *TBListInteractiveTTYCommandLines(void);
+
+/// Snapshot of running processes with RSS bytes & cumulative CPU nanoseconds (replaces `/bin/ps` forks).
+NSArray<NSDictionary<NSString *, id> *> *TBReadProcessSnapshots(void);
+
 NS_ASSUME_NONNULL_END
 
 #endif /* PRIVATE_APIS_H */

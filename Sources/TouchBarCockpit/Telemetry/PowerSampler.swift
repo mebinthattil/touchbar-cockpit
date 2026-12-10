@@ -33,6 +33,13 @@ final class PowerSampler {
     private var fallbackSysWatts: Double = 0
     private var fallbackInWatts: Double = 0
     private var fallbackBattWatts: Double = 0
+    private var batteryService: io_service_t = 0
+
+    deinit {
+        if batteryService != 0 {
+            IOObjectRelease(batteryService)
+        }
+    }
 
     func sample() -> Sample {
         let now = CFAbsoluteTimeGetCurrent()
@@ -92,13 +99,16 @@ final class PowerSampler {
     }
 
     private func refreshSmartBatteryProperties() {
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
-        guard service != 0 else { return }
-        defer { IOObjectRelease(service) }
+        if batteryService == 0 {
+            batteryService = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        }
+        guard batteryService != 0 else { return }
 
         var propsRef: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+        guard IORegistryEntryCreateCFProperties(batteryService, &propsRef, kCFAllocatorDefault, 0) == KERN_SUCCESS,
               let dict = propsRef?.takeRetainedValue() as? [String: Any] else {
+            IOObjectRelease(batteryService)
+            batteryService = 0
             return
         }
 

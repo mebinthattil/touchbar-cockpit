@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CPrivateAPIs
 
 final class CPUSampler {
     private var prevTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
@@ -107,32 +108,59 @@ final class CPUSampler {
         return Sample(total: totPct, user: userPct, system: sysPct, loadAvg1m: load1m, perCore: perCore)
     }
 
+    private static let topProcLock = NSLock()
+    private static var prevProcCPUNs: [Int32: UInt64] = [:]
+    private static var prevProcSampleTime: CFAbsoluteTime = 0
+
+    /// Zero-fork native top-CPU process sampler using libproc (`TBReadProcessSnapshots`).
     static func fetchTopProcesses(limit: Int = 3) -> [(name: String, pct: Double)] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-Aceo", "pcpu,comm", "-r"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard let text = String(data: data, encoding: .utf8) else { return [] }
-            var results: [(String, Double)] = []
-            for line in text.split(separator: "\n").dropFirst() {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                guard let spaceIdx = trimmed.firstIndex(where: { $0.isWhitespace }) else { continue }
-                let pctStr = String(trimmed[..<spaceIdx])
-                let name = String(trimmed[spaceIdx...]).trimmingCharacters(in: .whitespaces)
-                if let pct = Double(pctStr), !name.isEmpty {
-                    results.append((name, pct))
-                    if results.count >= limit { break }
+        topProcLock.lock()
+        var prevMap = prevProcCPUNs
+        var prevT = prevProcSampleTime
+        topProcLock.unlock()
+
+        var now = CFAbsoluteTimeGetCurrent()
+        // If first open (or stale > 10s), take a brief 180ms baseline delta on this background thread
+        if prevMap.isEmpty || (now - prevT) > 10.0 {
+            let base = TBReadProcessSnapshots()
+            prevMap.removeAll(keepingCapacity: true)
+            for row in base {
+                if let pid = (row["pid"] as? NSNumber)?.int32Value,
+                   let ns = (row["cpuNs"] as? NSNumber)?.uint64Value {
+                    prevMap[pid] = ns
                 }
             }
-            return results
-        } catch {
-            return []
+            prevT = now
+            Thread.sleep(forTimeInterval: 0.18)
+            now = CFAbsoluteTimeGetCurrent()
         }
+
+        let dtNs = max(1_000_000.0, (now - prevT) * 1_000_000_000.0)
+        let current = TBReadProcessSnapshots()
+        var nextMap: [Int32: UInt64] = [:]
+        nextMap.reserveCapacity(current.count)
+
+        var scored: [(name: String, pct: Double)] = []
+        for row in current {
+            guard let pid = (row["pid"] as? NSNumber)?.int32Value,
+                  let name = row["name"] as? String,
+                  let ns = (row["cpuNs"] as? NSNumber)?.uint64Value else { continue }
+            nextMap[pid] = ns
+            if let oldNs = prevMap[pid], ns >= oldNs {
+                let dNs = Double(ns - oldNs)
+                let pct = (dNs / dtNs) * 100.0
+                if pct >= 0.2 {
+                    scored.append((name, pct))
+                }
+            }
+        }
+
+        topProcLock.lock()
+        prevProcCPUNs = nextMap
+        prevProcSampleTime = now
+        topProcLock.unlock()
+
+        scored.sort { $0.pct > $1.pct }
+        return Array(scored.prefix(limit))
     }
 }

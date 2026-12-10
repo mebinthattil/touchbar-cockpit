@@ -10,6 +10,8 @@ final class NetworkSampler {
     private var prevTime: CFAbsoluteTime = 0
     private var lastProxyPoll: CFAbsoluteTime = 0
     private var cachedProxyActive: Bool = false
+    private var cachedIPv4Raw: UInt32 = 0
+    private var cachedIPv4String: String = ""
 
     struct Sample {
         let downBps: Double
@@ -55,13 +57,22 @@ final class NetworkSampler {
                     // Capture primary active physical IPv4 interface (prefer en0 Wi-Fi / first active en*)
                     if family == AF_INET, name.hasPrefix("en"), isUp {
                         let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                        var addrCopy = sin.sin_addr
-                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                        if inet_ntop(AF_INET, &addrCopy, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                            let ipStr = String(cString: buf)
-                            if !ipStr.hasPrefix("169.254.") && (primaryIf.isEmpty || name == "en0") {
-                                primaryIf = name
-                                localIP = ipStr
+                        let rawIP = sin.sin_addr.s_addr
+                        let ipHost = UInt32(bigEndian: rawIP)
+                        let isLinkLocal = ((ipHost >> 16) == 0xA9FE) // 169.254.x.x
+                        if !isLinkLocal && (primaryIf.isEmpty || name == "en0") {
+                            primaryIf = name
+                            if rawIP == cachedIPv4Raw && !cachedIPv4String.isEmpty {
+                                localIP = cachedIPv4String
+                            } else {
+                                var addrCopy = sin.sin_addr
+                                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                                if inet_ntop(AF_INET, &addrCopy, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                                    let ipStr = String(cString: buf)
+                                    cachedIPv4Raw = rawIP
+                                    cachedIPv4String = ipStr
+                                    localIP = ipStr
+                                }
                             }
                         }
                     }
@@ -108,7 +119,7 @@ final class NetworkSampler {
         prevOutBytes = outBytes
         prevTime = now
 
-        if (now - lastProxyPoll) >= 3.0 || lastProxyPoll == 0 {
+        if (now - lastProxyPoll) >= 5.0 || lastProxyPoll == 0 {
             cachedProxyActive = Self.isSystemProxyEnabled()
             lastProxyPoll = now
         }

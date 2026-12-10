@@ -92,6 +92,38 @@ enum AgentMascotRenderer {
         return CGGradient(colorsSpace: rgbSpace, colors: [c1, c2] as CFArray, locations: [0.0, 1.0])
     }()
     private static let badgeLabelFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+    private static let codexLabelFont = NSFont.systemFont(ofSize: 9.0, weight: .semibold)
+    private static var staticBadgeCache: [String: CGImage] = [:]
+
+    /// Renders static AGY / Codex badge once into a 2x Retina CGImage so repeated frames are a single GPU blit.
+    private static func cachedStaticBadge(key: String, size: CGSize, render: (CGContext, CGRect) -> Void) -> CGImage? {
+        let w = max(1, Int(round(size.width)))
+        let h = max(1, Int(round(size.height)))
+        let cacheKey = "\(key)|\(w)x\(h)"
+        if let hit = staticBadgeCache[cacheKey] { return hit }
+
+        let scale: CGFloat = 2.0
+        guard let offCtx = CGContext(
+            data: nil,
+            width: w * 2,
+            height: h * 2,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: rgbSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        offCtx.scaleBy(x: scale, y: scale)
+        let prevGfx = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: offCtx, flipped: false)
+        render(offCtx, CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+        NSGraphicsContext.current = prevGfx
+
+        guard let img = offCtx.makeImage() else { return nil }
+        if staticBadgeCache.count >= 8 { staticBadgeCache.removeAll(keepingCapacity: true) }
+        staticBadgeCache[cacheKey] = img
+        return img
+    }
 
     // MARK: - Public Entry Point
     static func drawMascot(
@@ -432,23 +464,27 @@ enum AgentMascotRenderer {
     // MARK: - 2. AGY (Google Antigravity): Exact Official Unaltered Logo
     // =========================================================================
     private static func drawAgyStaticLogo(ctx: CGContext, rect: CGRect) {
-        let label = "AGY" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: Self.badgeLabelFont,
-            .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1.0)
-        ]
-        let textSz = label.size(withAttributes: attrs)
-        let iconSize: CGFloat = 19.5
-        let gap: CGFloat = 5.5
-        let totalW = iconSize + gap + textSz.width
-        let startX = rect.midX - totalW / 2.0
+        if let cached = cachedStaticBadge(key: "agy", size: rect.size, render: { offCtx, localRect in
+            let label = "AGY" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: Self.badgeLabelFont,
+                .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1.0)
+            ]
+            let textSz = label.size(withAttributes: attrs)
+            let iconSize: CGFloat = 19.5
+            let gap: CGFloat = 5.5
+            let totalW = iconSize + gap + textSz.width
+            let startX = localRect.midX - totalW / 2.0
 
-        ctx.saveGState()
-        ctx.translateBy(x: startX + iconSize / 2.0, y: rect.midY)
-        drawOfficialAgyLogo(ctx: ctx, size: iconSize)
-        ctx.restoreGState()
+            offCtx.saveGState()
+            offCtx.translateBy(x: startX + iconSize / 2.0, y: localRect.midY)
+            drawOfficialAgyLogo(ctx: offCtx, size: iconSize)
+            offCtx.restoreGState()
 
-        label.draw(at: NSPoint(x: startX + iconSize + gap, y: rect.midY - textSz.height / 2.0), withAttributes: attrs)
+            label.draw(at: NSPoint(x: startX + iconSize + gap, y: localRect.midY - textSz.height / 2.0), withAttributes: attrs)
+        }) {
+            ctx.draw(cached, in: rect)
+        }
     }
 
     private static func drawOfficialAgyLogo(ctx: CGContext, size: CGFloat) {
@@ -475,23 +511,27 @@ enum AgentMascotRenderer {
     // MARK: - 3. CODEX (OpenAI Codex): Exact Official Unaltered Blossom `>_` Logo
     // =========================================================================
     private static func drawCodexStaticLogo(ctx: CGContext, rect: CGRect) {
-        let label = "CODEX" as NSString
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9.0, weight: .semibold),
-            .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1.0)
-        ]
-        let textSz = label.size(withAttributes: attrs)
-        let iconSize: CGFloat = 19.0
-        let gap: CGFloat = 5.5
-        let totalW = iconSize + gap + textSz.width
-        let startX = rect.midX - totalW / 2.0
+        if let cached = cachedStaticBadge(key: "codex", size: rect.size, render: { offCtx, localRect in
+            let label = "CODEX" as NSString
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: Self.codexLabelFont,
+                .foregroundColor: NSColor(calibratedWhite: 0.90, alpha: 1.0)
+            ]
+            let textSz = label.size(withAttributes: attrs)
+            let iconSize: CGFloat = 19.0
+            let gap: CGFloat = 5.5
+            let totalW = iconSize + gap + textSz.width
+            let startX = localRect.midX - totalW / 2.0
 
-        ctx.saveGState()
-        ctx.translateBy(x: startX + iconSize / 2.0, y: rect.midY)
-        drawOfficialCodexMark(ctx: ctx, size: iconSize)
-        ctx.restoreGState()
+            offCtx.saveGState()
+            offCtx.translateBy(x: startX + iconSize / 2.0, y: localRect.midY)
+            drawOfficialCodexMark(ctx: offCtx, size: iconSize)
+            offCtx.restoreGState()
 
-        label.draw(at: NSPoint(x: startX + iconSize + gap, y: rect.midY - textSz.height / 2.0), withAttributes: attrs)
+            label.draw(at: NSPoint(x: startX + iconSize + gap, y: localRect.midY - textSz.height / 2.0), withAttributes: attrs)
+        }) {
+            ctx.draw(cached, in: rect)
+        }
     }
 
     private static func drawOfficialCodexMark(ctx: CGContext, size: CGFloat) {
