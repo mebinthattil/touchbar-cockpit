@@ -106,8 +106,13 @@ final class AudioController {
     private static let propListeningModeSupport: AudioObjectPropertySelector = 0x6C73_6D73 // 'lsms'
     private static let propEarPlacement: AudioObjectPropertySelector = 0x6965_7362         // 'iesb'
     private static let propPrimaryEar: AudioObjectPropertySelector = 0x7072_6973           // 'pris'
+    private static let cachedCaseBatteryDefaultsKey = "TouchBarCockpit.cachedCaseBatteryByDevice"
 
     private let btQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.btbattery", qos: .utility)
+    private let caseBatteryCacheLock = NSLock()
+    private var cachedCaseBatteryByDevice: [String: String] = (
+        UserDefaults.standard.dictionary(forKey: AudioController.cachedCaseBatteryDefaultsKey) as? [String: String]
+    ) ?? [:]
     private var listenersInstalled = false
     private var lastKnownDefaultID: AudioDeviceID = 0
     private var lastKnownBTDeviceIDs: Set<AudioDeviceID> = []
@@ -395,6 +400,20 @@ final class AudioController {
         return transport
     }
 
+    private func storeCachedCaseBattery(_ level: String, forKey key: String) {
+        caseBatteryCacheLock.lock()
+        defer { caseBatteryCacheLock.unlock() }
+        guard cachedCaseBatteryByDevice[key] != level else { return }
+        cachedCaseBatteryByDevice[key] = level
+        UserDefaults.standard.set(cachedCaseBatteryByDevice, forKey: Self.cachedCaseBatteryDefaultsKey)
+    }
+
+    private func cachedCaseBattery(forKey key: String) -> String? {
+        caseBatteryCacheLock.lock()
+        defer { caseBatteryCacheLock.unlock() }
+        return cachedCaseBatteryByDevice[key]
+    }
+
     /// Reads connected Bluetooth headset/AirPods battery levels on-demand (ONLY called on connect/switch, 0 idle polling).
     func fetchBluetoothBatterySync(matching deviceName: String) -> BluetoothBatteryInfo? {
         let proc = Process()
@@ -422,14 +441,28 @@ final class AudioController {
                         guard matches else { continue }
                         let left = props["device_batteryLevelLeft"] as? String
                         let right = props["device_batteryLevelRight"] as? String
-                        let caseLvl = props["device_batteryLevelCase"] as? String
+                        let rawCase = (props["device_batteryLevelCase"] as? String)?
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let liveCase: String? = {
+                            guard let raw = rawCase, !raw.isEmpty, !raw.hasPrefix("-"),
+                                  raw.rangeOfCharacter(from: .decimalDigits) != nil else {
+                                return nil
+                            }
+                            return raw
+                        }()
                         let main = props["device_batteryLevelMain"] as? String
-                        if left != nil || right != nil || caseLvl != nil || main != nil {
+                        if let liveCase = liveCase {
+                            storeCachedCaseBattery(liveCase, forKey: nl)
+                        }
+                        if left != nil || right != nil || liveCase != nil || main != nil {
+                            let effectiveCase = liveCase
+                                ?? cachedCaseBattery(forKey: nl)
+                                ?? cachedCaseBattery(forKey: targetLower)
                             return BluetoothBatteryInfo(
                                 deviceName: name,
                                 left: left,
                                 right: right,
-                                caseLevel: caseLvl,
+                                caseLevel: effectiveCase,
                                 main: main
                             )
                         }
