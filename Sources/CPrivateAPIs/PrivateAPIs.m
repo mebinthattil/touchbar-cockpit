@@ -8,7 +8,9 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <libproc.h>
 #import <sys/sysctl.h>
+#import <sys/stat.h>
 #import <mach/mach_time.h>
+#import <os/lock.h>
 
 // ============================================================================
 // MARK: - DFRFoundation (System-Modal Touch Bar)
@@ -57,13 +59,6 @@ void TBDismissSystemModalTouchBar(NSTouchBar *touchBar) {
     }
 }
 
-void TBMinimizeSystemModalTouchBar(NSTouchBar *touchBar) {
-    SEL sel = NSSelectorFromString(@"minimizeSystemModalTouchBar:");
-    if ([NSTouchBar respondsToSelector:sel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)([NSTouchBar class], sel, touchBar);
-    }
-}
-
 // ============================================================================
 // MARK: - Display Brightness (DisplayServices)
 // ============================================================================
@@ -71,45 +66,56 @@ void TBMinimizeSystemModalTouchBar(NSTouchBar *touchBar) {
 typedef int (*DSGetBrightnessFn)(uint32_t display, float *brightness);
 typedef int (*DSSetBrightnessFn)(uint32_t display, float brightness);
 
-static void *DSHandle(void) {
-    static void *handle = NULL;
+static DSGetBrightnessFn TBDisplayGetBrightnessFn(void) {
+    static DSGetBrightnessFn fn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        handle = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+        void *h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+        if (h) fn = (DSGetBrightnessFn)dlsym(h, "DisplayServicesGetBrightness");
     });
-    return handle;
+    return fn;
+}
+
+static DSSetBrightnessFn TBDisplaySetBrightnessFn(void) {
+    static DSSetBrightnessFn fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY);
+        if (h) fn = (DSSetBrightnessFn)dlsym(h, "DisplayServicesSetBrightness");
+    });
+    return fn;
 }
 
 static CGDirectDisplayID TBFindBuiltinDisplay(void) {
-    CGDirectDisplayID displays[16];
-    uint32_t count = 0;
-    if (CGGetOnlineDisplayList(16, displays, &count) == kCGErrorSuccess && count > 0) {
-        for (uint32_t i = 0; i < count; i++) {
-            if (CGDisplayIsBuiltin(displays[i])) {
-                return displays[i];
+    static CGDirectDisplayID cachedBuiltin = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        CGDirectDisplayID displays[16];
+        uint32_t count = 0;
+        if (CGGetOnlineDisplayList(16, displays, &count) == kCGErrorSuccess && count > 0) {
+            for (uint32_t i = 0; i < count; i++) {
+                if (CGDisplayIsBuiltin(displays[i])) {
+                    cachedBuiltin = displays[i];
+                    break;
+                }
             }
         }
-    }
-    return CGMainDisplayID();
+    });
+    return cachedBuiltin != 0 ? cachedBuiltin : CGMainDisplayID();
 }
 
 BOOL TBGetDisplayBrightness(float *outBrightness) {
-    void *h = DSHandle();
-    if (!h || !outBrightness) return NO;
-    DSGetBrightnessFn fn = (DSGetBrightnessFn)dlsym(h, "DisplayServicesGetBrightness");
+    if (!outBrightness) return NO;
+    DSGetBrightnessFn fn = TBDisplayGetBrightnessFn();
     if (!fn) return NO;
-    CGDirectDisplayID disp = TBFindBuiltinDisplay();
-    return fn(disp, outBrightness) == 0;
+    return fn(TBFindBuiltinDisplay(), outBrightness) == 0;
 }
 
 BOOL TBSetDisplayBrightness(float brightness) {
-    void *h = DSHandle();
-    if (!h) return NO;
-    DSSetBrightnessFn fn = (DSSetBrightnessFn)dlsym(h, "DisplayServicesSetBrightness");
+    DSSetBrightnessFn fn = TBDisplaySetBrightnessFn();
     if (!fn) return NO;
     float clamped = fmaxf(0.0f, fminf(1.0f, brightness));
-    CGDirectDisplayID disp = TBFindBuiltinDisplay();
-    return fn(disp, clamped) == 0;
+    return fn(TBFindBuiltinDisplay(), clamped) == 0;
 }
 
 // ============================================================================
@@ -132,8 +138,14 @@ static id TBKeyboardClient(void) {
 float TBGetKeyboardBrightness(void) {
     id client = TBKeyboardClient();
     if (!client) return 0.0f;
-    SEL sel = NSSelectorFromString(@"brightnessForKeyboard:");
-    if ([client respondsToSelector:sel]) {
+    static SEL sel = NULL;
+    static BOOL responds = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sel = NSSelectorFromString(@"brightnessForKeyboard:");
+        responds = [client respondsToSelector:sel];
+    });
+    if (responds) {
         return ((float (*)(id, SEL, uint64_t))objc_msgSend)(client, sel, 1);
     }
     return 0.0f;
@@ -143,8 +155,14 @@ void TBSetKeyboardBrightness(float brightness) {
     id client = TBKeyboardClient();
     if (!client) return;
     float clamped = fmaxf(0.0f, fminf(1.0f, brightness));
-    SEL sel = NSSelectorFromString(@"setBrightness:forKeyboard:");
-    if ([client respondsToSelector:sel]) {
+    static SEL sel = NULL;
+    static BOOL responds = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sel = NSSelectorFromString(@"setBrightness:forKeyboard:");
+        responds = [client respondsToSelector:sel];
+    });
+    if (responds) {
         ((BOOL (*)(id, SEL, float, uint64_t))objc_msgSend)(client, sel, clamped, 1);
     }
 }
@@ -302,8 +320,14 @@ static void TBShowOSDInternal(int64_t imageID, float value01, BOOL forceShow) {
     lastFilled = filled;
     lastTime = now;
 
-    SEL sel = NSSelectorFromString(@"showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:");
-    if ([mgr respondsToSelector:sel]) {
+    static SEL sel = NULL;
+    static BOOL responds = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sel = NSSelectorFromString(@"showImage:onDisplayID:priority:msecUntilFade:filledChiclets:totalChiclets:locked:");
+        responds = [mgr respondsToSelector:sel];
+    });
+    if (responds) {
         uint32_t displayID = (uint32_t)CGMainDisplayID();
         ((OSDShowImageFn)objc_msgSend)(mgr, sel, imageID, displayID, 0x1f4, 1000, filled, totalChiclets, NO);
     }
@@ -546,6 +570,10 @@ static BOOL TBSMCReadKey(io_connect_t conn, const char *keyStr, SMCKeyData_t *ou
         size_t outSize = sizeof(SMCKeyData_t);
         kern_return_t kr = IOConnectCallStructMethod(conn, KERNEL_INDEX_SMC, &input, sizeof(input), outData, &outSize);
         if (kr != KERN_SUCCESS || outData->keyInfo.dataSize == 0) {
+            // Negative-cache missing keys (e.g. fanless MacBook Air F0Ac) so we don't repeat failed SMC traps!
+            if (cacheCount < 24) {
+                cache[cacheCount++] = (TBSMCKeyCacheEntry){ key, 0, 0 };
+            }
             return NO;
         }
         cachedSize = outData->keyInfo.dataSize;
@@ -553,6 +581,8 @@ static BOOL TBSMCReadKey(io_connect_t conn, const char *keyStr, SMCKeyData_t *ou
         if (cacheCount < 24) {
             cache[cacheCount++] = (TBSMCKeyCacheEntry){ key, cachedSize, cachedType };
         }
+    } else if (cachedSize == 0) {
+        return NO;
     }
 
     input.keyInfo.dataSize = cachedSize;
@@ -673,49 +703,58 @@ static int TBMaxArgMax(void) {
 
 NSArray<NSString *> *TBListInteractiveTTYCommandLines(void) {
     NSMutableArray<NSString *> *results = [NSMutableArray array];
-    int estimated = proc_listallpids(NULL, 0);
-    if (estimated <= 0) return results;
 
-    int capacity = estimated + 64;
-    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * (size_t)capacity);
-    if (!pids) return results;
+    // Single KERN_PROC_ALL sysctl replaces 600+ per-PID proc_pidinfo syscalls!
+    int procMib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL };
+    size_t bufLen = 0;
+    if (sysctl(procMib, 3, NULL, &bufLen, NULL, 0) != 0 || bufLen == 0) {
+        return results;
+    }
+    bufLen += sizeof(struct kinfo_proc) * 32;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(bufLen);
+    if (!procs) return results;
 
-    int count = proc_listallpids(pids, (int)(sizeof(pid_t) * (size_t)capacity));
-    if (count <= 0) {
-        free(pids);
+    if (sysctl(procMib, 3, procs, &bufLen, NULL, 0) != 0) {
+        free(procs);
+        return results;
+    }
+    size_t procCount = bufLen / sizeof(struct kinfo_proc);
+
+    // Reuse a single persistent arg buffer across polls (eliminates 256 KB malloc/free churn every 4s)
+    static os_unfair_lock argLock = OS_UNFAIR_LOCK_INIT;
+    static char *sharedArgBuf = NULL;
+    static int sharedArgBufLen = 0;
+    os_unfair_lock_lock(&argLock);
+    if (!sharedArgBuf) {
+        sharedArgBufLen = TBMaxArgMax();
+        sharedArgBuf = (char *)malloc((size_t)sharedArgBufLen);
+    }
+    if (!sharedArgBuf) {
+        os_unfair_lock_unlock(&argLock);
+        free(procs);
         return results;
     }
 
-    int maxBuf = TBMaxArgMax();
-    char *argBuf = (char *)malloc((size_t)maxBuf);
-    if (!argBuf) {
-        free(pids);
-        return results;
-    }
+    for (size_t i = 0; i < procCount; i++) {
+        dev_t tdev = procs[i].kp_eproc.e_tdev;
+        // Require an attached controlling TTY (excludes detached daemons whose e_tdev == -1 / 0)
+        if (tdev == (dev_t)-1 || tdev == 0) continue;
 
-    for (int i = 0; i < count; i++) {
-        pid_t pid = pids[i];
+        pid_t pid = procs[i].kp_proc.p_pid;
         if (pid <= 0) continue;
 
-        struct proc_bsdinfo bsd;
-        int ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, (int)sizeof(bsd));
-        if (ret != (int)sizeof(bsd)) continue;
-
-        // Require an attached controlling TTY (excludes detached daemons whose e_tdev == -1 / 0)
-        if (bsd.e_tdev == (dev_t)-1 || bsd.e_tdev == 0) continue;
-
         int mib[3] = { CTL_KERN, KERN_PROCARGS2, pid };
-        size_t size = (size_t)maxBuf;
-        if (sysctl(mib, 3, argBuf, &size, NULL, 0) != 0 || size < sizeof(int)) {
+        size_t size = (size_t)sharedArgBufLen;
+        if (sysctl(mib, 3, sharedArgBuf, &size, NULL, 0) != 0 || size < sizeof(int)) {
             continue;
         }
 
         int argc = 0;
-        memcpy(&argc, argBuf, sizeof(int));
+        memcpy(&argc, sharedArgBuf, sizeof(int));
         if (argc <= 0 || argc > 64) argc = 16;
 
-        char *p = argBuf + sizeof(int);
-        char *end = argBuf + size;
+        char *p = sharedArgBuf + sizeof(int);
+        char *end = sharedArgBuf + size;
 
         // Skip exec_path (NUL-terminated) and trailing NUL padding
         while (p < end && *p != '\0') p++;
@@ -742,12 +781,14 @@ NSArray<NSString *> *TBListInteractiveTTYCommandLines(void) {
         }
     }
 
-    free(argBuf);
-    free(pids);
+    os_unfair_lock_unlock(&argLock);
+    free(procs);
     return results;
 }
 
-NSArray<NSDictionary<NSString *, id> *> *TBReadProcessSnapshots(void) {
+int32_t TBReadProcessSnapshotsRaw(TBProcessSnapshot *outBuffer, int32_t maxCount) {
+    if (!outBuffer || maxCount <= 0) return 0;
+
     static double machToNs = 1.0;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -757,21 +798,21 @@ NSArray<NSDictionary<NSString *, id> *> *TBReadProcessSnapshots(void) {
         }
     });
 
-    NSMutableArray<NSDictionary<NSString *, id> *> *results = [NSMutableArray array];
     int estimated = proc_listallpids(NULL, 0);
-    if (estimated <= 0) return results;
+    if (estimated <= 0) return 0;
 
     int capacity = estimated + 64;
     pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * (size_t)capacity);
-    if (!pids) return results;
+    if (!pids) return 0;
 
     int count = proc_listallpids(pids, (int)(sizeof(pid_t) * (size_t)capacity));
     if (count <= 0) {
         free(pids);
-        return results;
+        return 0;
     }
 
-    for (int i = 0; i < count; i++) {
+    int32_t written = 0;
+    for (int i = 0; i < count && written < maxCount; i++) {
         pid_t pid = pids[i];
         if (pid <= 0) continue;
 
@@ -782,21 +823,27 @@ NSArray<NSDictionary<NSString *, id> *> *TBReadProcessSnapshots(void) {
         const char *rawName = info.pbsd.pbi_name[0] ? info.pbsd.pbi_name : info.pbsd.pbi_comm;
         if (!rawName || rawName[0] == '\0') continue;
 
-        NSString *name = [NSString stringWithUTF8String:rawName];
-        if (!name || name.length == 0) continue;
-
-        uint64_t rss = info.ptinfo.pti_resident_size;
+        TBProcessSnapshot *slot = &outBuffer[written++];
+        slot->pid = pid;
+        slot->rssBytes = info.ptinfo.pti_resident_size;
         uint64_t totalTicks = info.ptinfo.pti_total_user + info.ptinfo.pti_total_system;
-        uint64_t cpuNs = (uint64_t)((double)totalTicks * machToNs);
-
-        [results addObject:@{
-            @"pid": @(pid),
-            @"name": name,
-            @"rss": @(rss),
-            @"cpuNs": @(cpuNs)
-        }];
+        slot->cpuNs = (uint64_t)((double)totalTicks * machToNs);
+        strlcpy(slot->name, rawName, sizeof(slot->name));
     }
 
     free(pids);
-    return results;
+    return written;
+}
+
+BOOL TBStatFileMeta(const char *path, double *outMtime, uint64_t *outSize) {
+    if (!path) return NO;
+    struct stat st;
+    if (stat(path, &st) != 0) return NO;
+    if (outMtime) {
+        *outMtime = (double)st.st_mtimespec.tv_sec + (double)st.st_mtimespec.tv_nsec * 1e-9;
+    }
+    if (outSize) {
+        *outSize = st.st_size > 0 ? (uint64_t)st.st_size : 0;
+    }
+    return YES;
 }

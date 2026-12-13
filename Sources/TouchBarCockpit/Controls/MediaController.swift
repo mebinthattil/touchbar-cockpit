@@ -224,10 +224,13 @@ final class MediaController {
 
     func invalidateIfClosed() {
         let runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
-        if let bid = lastState.appBundleID, !runningIDs.contains(bid) {
-            lastState = NowPlayingState()
-            cachedArtworkKey = ""
-            cachedArtworkImage = nil
+        queue.async { [weak self] in
+            guard let self = self else { return }
+            if let bid = self.lastState.appBundleID, !runningIDs.contains(bid) {
+                self.lastState = NowPlayingState()
+                self.cachedArtworkKey = ""
+                self.cachedArtworkImage = nil
+            }
         }
     }
 
@@ -263,43 +266,64 @@ final class MediaController {
                 self.lastPlayingBundleID = nil
             }
 
-            // Gather live state from running native players (Direct NSAppleScript -> falls back to DistributedNotification push cache -> falls back to cross-Space window title)
+            // Gather live state from running native players, prioritizing frontmost / last-playing player
+            // and short-circuiting remaining AppleScript IPCs as soon as a Priority-1 actively playing player is found!
             var nativeStates: [String: NowPlayingState] = [:]
-
-            if runningIDs.contains("com.spotify.client") {
-                if let s = self.querySpotify() {
-                    nativeStates["com.spotify.client"] = s
-                    self.pushedStates["com.spotify.client"] = s
-                } else if let pushed = self.pushedStates["com.spotify.client"] {
-                    nativeStates["com.spotify.client"] = pushed
-                } else if let winSpotify = self.fallbackSpotifyFromWindows(runningApps: runningApps) {
-                    nativeStates["com.spotify.client"] = winSpotify
-                }
-            }
-
-            if runningIDs.contains("com.apple.Music") {
-                if let m = self.queryMusic() {
-                    nativeStates["com.apple.Music"] = m
-                    self.pushedStates["com.apple.Music"] = m
-                } else if let pushed = self.pushedStates["com.apple.Music"] {
-                    nativeStates["com.apple.Music"] = pushed
-                }
-            }
-
-            if runningIDs.contains("org.videolan.vlc"), let v = self.queryVLC() {
-                nativeStates["org.videolan.vlc"] = v
+            var orderedPlayers: [String] = []
+            for preferred in [frontBid, self.lastPlayingBundleID, "com.spotify.client", "com.apple.Music", "org.videolan.vlc"] {
+                guard let bid = preferred,
+                      (bid == "com.spotify.client" || bid == "com.apple.Music" || bid == "org.videolan.vlc"),
+                      runningIDs.contains(bid),
+                      !orderedPlayers.contains(bid) else { continue }
+                orderedPlayers.append(bid)
             }
 
             var detected: NowPlayingState? = nil
 
-            // Priority 1: Any native player currently PLAYING
-            if let fBid = frontBid, let st = nativeStates[fBid], st.isPlaying {
-                detected = st
-            } else {
-                for bid in ["com.spotify.client", "com.apple.Music", "org.videolan.vlc"] {
-                    if let st = nativeStates[bid], st.isPlaying {
+            for bid in orderedPlayers {
+                let st: NowPlayingState?
+                switch bid {
+                case "com.spotify.client":
+                    if let s = self.querySpotify() {
+                        self.pushedStates[bid] = s
+                        st = s
+                    } else if let pushed = self.pushedStates[bid] {
+                        st = pushed
+                    } else {
+                        st = self.fallbackSpotifyFromWindows(runningApps: runningApps)
+                    }
+                case "com.apple.Music":
+                    if let m = self.queryMusic() {
+                        self.pushedStates[bid] = m
+                        st = m
+                    } else {
+                        st = self.pushedStates[bid]
+                    }
+                case "org.videolan.vlc":
+                    st = self.queryVLC()
+                default:
+                    st = nil
+                }
+                if let st = st {
+                    nativeStates[bid] = st
+                    // Priority 1 short-circuit: if frontmost (or any higher-priority) native player is actively playing, stop querying others!
+                    if st.isPlaying && (bid == frontBid || frontBid == nil || !orderedPlayers.contains(frontBid!)) {
                         detected = st
                         break
+                    }
+                }
+            }
+
+            // Priority 1: Any native player currently PLAYING
+            if detected == nil {
+                if let fBid = frontBid, let st = nativeStates[fBid], st.isPlaying {
+                    detected = st
+                } else {
+                    for bid in ["com.spotify.client", "com.apple.Music", "org.videolan.vlc"] {
+                        if let st = nativeStates[bid], st.isPlaying {
+                            detected = st
+                            break
+                        }
                     }
                 }
             }
@@ -310,10 +334,12 @@ final class MediaController {
             }
 
             // Priority 3: Frontmost browser / video player with a media tab (YouTube, IINA)
-            if detected == nil,
-               Self.isBrowserOrVideoBundle(frontBid),
-               let browserMedia = self.detectBrowserOrPlayerWindowMedia(runningApps: runningApps, frontmost: frontApp) {
-                detected = browserMedia
+            var checkedBrowsers = false
+            if detected == nil, Self.isBrowserOrVideoBundle(frontBid) {
+                checkedBrowsers = true
+                if let browserMedia = self.detectBrowserOrPlayerWindowMedia(runningApps: runningApps, frontmost: frontApp) {
+                    detected = browserMedia
+                }
             }
 
             // Priority 4: Most recently playing native player still running
@@ -331,8 +357,8 @@ final class MediaController {
                 }
             }
 
-            // Priority 6: Background browser media tab across any Space
-            if detected == nil,
+            // Priority 6: Background browser media tab across any Space (skipped if Priority 3 already scanned all browsers!)
+            if detected == nil, !checkedBrowsers,
                let browserMedia = self.detectBrowserOrPlayerWindowMedia(runningApps: runningApps, frontmost: frontApp) {
                 detected = browserMedia
             }
@@ -477,11 +503,11 @@ final class MediaController {
             guard let self = self else { return }
             switch self.lastState.source {
             case .spotify:
-                _ = self.runInProcessAppleScript(String(format: "tell application \"Spotify\" to set player position to %.2f", clamped))
+                self.runUncachedAppleScript(String(format: "tell application \"Spotify\" to set player position to %.2f", clamped))
             case .music:
-                _ = self.runInProcessAppleScript(String(format: "tell application \"Music\" to set player position to %.2f", clamped))
+                self.runUncachedAppleScript(String(format: "tell application \"Music\" to set player position to %.2f", clamped))
             case .vlc:
-                _ = self.runInProcessAppleScript(String(format: "tell application \"VLC\" to set current time to %d", Int(clamped)))
+                self.runUncachedAppleScript(String(format: "tell application \"VLC\" to set current time to %d", Int(clamped)))
             case .universal:
                 break
             }
@@ -500,13 +526,13 @@ final class MediaController {
             switch self.lastState.source {
             case .spotify:
                 let target = max(0, self.lastState.interpolatedElapsed() + deltaSeconds)
-                _ = self.runInProcessAppleScript(String(format: "tell application \"Spotify\" to set player position to %.2f", target))
+                self.runUncachedAppleScript(String(format: "tell application \"Spotify\" to set player position to %.2f", target))
             case .music:
                 let target = max(0, self.lastState.interpolatedElapsed() + deltaSeconds)
-                _ = self.runInProcessAppleScript(String(format: "tell application \"Music\" to set player position to %.2f", target))
+                self.runUncachedAppleScript(String(format: "tell application \"Music\" to set player position to %.2f", target))
             case .vlc:
                 let target = max(0, self.lastState.interpolatedElapsed() + deltaSeconds)
-                _ = self.runInProcessAppleScript(String(format: "tell application \"VLC\" to set current time to %d", Int(target)))
+                self.runUncachedAppleScript(String(format: "tell application \"VLC\" to set current time to %d", Int(target)))
             case .universal:
                 let ok = TBMediaRemoteSkip(deltaSeconds)
                 if frontIsVideoApp {
@@ -525,8 +551,25 @@ final class MediaController {
         }
     }
 
-    // MARK: - Cross-Space Window Title Detection (CGWindowList + AXUIElement)
-    private func allWindowTitles(forPID pid: pid_t) -> [String] {
+    // MARK: - Cross-Space Window Title Detection (Single CGWindowList Snapshot + AXUIElement)
+    private func snapshotCGWindowTitlesByPID(filterPIDs: Set<pid_t>) -> [pid_t: [String]] {
+        var byPID: [pid_t: [String]] = [:]
+        guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return byPID
+        }
+        for w in list {
+            guard let ownerPID = w[kCGWindowOwnerPID as String] as? pid_t,
+                  filterPIDs.contains(ownerPID),
+                  let name = w[kCGWindowName as String] as? String,
+                  !name.isEmpty else { continue }
+            if byPID[ownerPID]?.contains(name) != true {
+                byPID[ownerPID, default: []].append(name)
+            }
+        }
+        return byPID
+    }
+
+    private func allWindowTitles(forPID pid: pid_t, cgTitles: [String]? = nil) -> [String] {
         var titles: [String] = []
 
         // 1. Current Space via AXUIElement
@@ -545,14 +588,11 @@ final class MediaController {
             }
         }
 
-        // 2. All Spaces via CGWindowListCopyWindowInfo
-        if let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            for w in list {
-                guard let ownerPID = w[kCGWindowOwnerPID as String] as? pid_t, ownerPID == pid,
-                      let name = w[kCGWindowName as String] as? String, !name.isEmpty else { continue }
-                if !titles.contains(name) {
-                    titles.append(name)
-                }
+        // 2. All Spaces via pre-snapshotted CGWindowListCopyWindowInfo (or single-PID lookup)
+        let extra = cgTitles ?? (snapshotCGWindowTitlesByPID(filterPIDs: [pid])[pid] ?? [])
+        for name in extra {
+            if !titles.contains(name) {
+                titles.append(name)
             }
         }
 
@@ -595,13 +635,18 @@ final class MediaController {
         if let frontPID = frontmost?.processIdentifier {
             candidates.sort { ($0.processIdentifier == frontPID ? 0 : 1) < ($1.processIdentifier == frontPID ? 0 : 1) }
         }
+        guard !candidates.isEmpty else { return nil }
+
+        // Fetch CGWindowList ONCE across all candidate browsers instead of N separate WindowServer IPCs!
+        let pidSet = Set(candidates.map { $0.processIdentifier })
+        let cgByPID = snapshotCGWindowTitlesByPID(filterPIDs: pidSet)
 
         for app in candidates {
             let rawBid = app.bundleIdentifier ?? ""
             let bid = rawBid.lowercased()
             let appIcon = !rawBid.isEmpty ? iconForApp(bundleID: rawBid) : nil
 
-            for rawTitle in allWindowTitles(forPID: app.processIdentifier) {
+            for rawTitle in allWindowTitles(forPID: app.processIdentifier, cgTitles: cgByPID[app.processIdentifier] ?? []) {
                 if bid.contains("iina"), !rawTitle.isEmpty, rawTitle != "IINA" {
                     return NowPlayingState(
                         source: .universal,
@@ -917,7 +962,7 @@ final class MediaController {
             end tell
             """
             var thumb: NSImage? = nil
-            if let script = NSAppleScript(source: artScript) {
+            if let script = cachedAppleScript(artScript) {
                 var err: NSDictionary?
                 let desc = script.executeAndReturnError(&err)
                 if err == nil && desc.data.count > 64 {
@@ -954,27 +999,28 @@ final class MediaController {
         return nil
     }
 
+    /// Subsamples directly via ImageIO thumbnailing (never allocates a full 3000x3000 / 36 MB intermediate bitmap!).
     private static func downsampleThumbnail(data: Data, pixelSize: Int) -> NSImage? {
-        guard let src = NSImage(data: data),
-              let cg = src.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+        guard let imgSrc = CGImageSourceCreateWithData(data as CFData, nil) else {
             return nil
         }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelSize,
-            height: pixelSize,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: pixelSize
+        ]
+        guard let scaled = CGImageSourceCreateThumbnailAtIndex(imgSrc, 0, opts as CFDictionary) else {
             return nil
         }
-        ctx.interpolationQuality = .high
-        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
-        guard let scaled = ctx.makeImage() else { return nil }
         return NSImage(cgImage: scaled, size: NSSize(width: 26, height: 26))
+    }
+
+    /// Executes a dynamic one-off script (like scrubbing to a specific timestamp) without polluting `compiledScriptCache`.
+    private func runUncachedAppleScript(_ source: String) {
+        guard let script = NSAppleScript(source: source) else { return }
+        var err: NSDictionary?
+        script.executeAndReturnError(&err)
     }
 
     private func cachedAppleScript(_ source: String) -> NSAppleScript? {

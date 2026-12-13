@@ -10,7 +10,6 @@ NS_ASSUME_NONNULL_BEGIN
 void TBConfigureSystemModal(BOOL showCloseBox);
 void TBPresentSystemModalTouchBar(NSTouchBar *touchBar, NSString *identifier);
 void TBDismissSystemModalTouchBar(NSTouchBar *touchBar);
-void TBMinimizeSystemModalTouchBar(NSTouchBar *touchBar);
 
 // MARK: - Display Brightness (DisplayServices)
 BOOL TBGetDisplayBrightness(float *outBrightness);
@@ -79,8 +78,18 @@ TBSMCPowerInfo TBReadSMCPowerInfo(void);
 /// Returns command-line strings for processes attached to an interactive TTY (excludes background daemons).
 NSArray<NSString *> *TBListInteractiveTTYCommandLines(void);
 
-/// Snapshot of running processes with RSS bytes & cumulative CPU nanoseconds (replaces `/bin/ps` forks).
-NSArray<NSDictionary<NSString *, id> *> *TBReadProcessSnapshots(void);
+typedef struct {
+    int32_t pid;
+    uint64_t rssBytes;
+    uint64_t cpuNs;
+    char name[64];
+} TBProcessSnapshot;
+
+/// Zero-ObjC-allocation snapshot of running processes with RSS bytes & cumulative CPU nanoseconds.
+int32_t TBReadProcessSnapshotsRaw(TBProcessSnapshot *outBuffer, int32_t maxCount);
+
+/// Fast POSIX `stat()` metadata read (eliminates macOS FileManager listxattr/getxattr/NSDictionary overhead).
+BOOL TBStatFileMeta(const char *path, double *outMtime, uint64_t *outSize);
 
 NS_ASSUME_NONNULL_END
 

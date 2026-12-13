@@ -12,6 +12,7 @@ final class NetworkSampler {
     private var cachedProxyActive: Bool = false
     private var cachedIPv4Raw: UInt32 = 0
     private var cachedIPv4String: String = ""
+    private let dynamicStore: SCDynamicStore? = SCDynamicStoreCreate(nil, "TouchBarCockpit.NetworkSampler" as CFString, nil, nil)
 
     struct Sample {
         let downBps: Double
@@ -40,53 +41,53 @@ final class NetworkSampler {
             var ptr: UnsafeMutablePointer<ifaddrs>? = first
             while let cur = ptr {
                 let ifa = cur.pointee
-                let name = String(cString: ifa.ifa_name)
                 let flags = Int32(ifa.ifa_flags)
                 let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
 
-                if let addr = ifa.ifa_addr {
+                if isUp, let addr = ifa.ifa_addr, let rawName = ifa.ifa_name {
                     let family = Int32(addr.pointee.sa_family)
+                    if family == AF_LINK || family == AF_INET {
+                        // Fast zero-allocation C prefix check before ever constructing a Swift String!
+                        let c0 = rawName[0]
+                        let c1 = c0 != 0 ? rawName[1] : 0
+                        let isEn = (c0 == 0x65 && c1 == 0x6E) // "en"
+                        let isUtun = (c0 == 0x75 && c1 == 0x74 && rawName[2] == 0x75 && rawName[3] == 0x6E) // "utun"
 
-                    // Link layer counters for physical/active network interfaces (en*, bridge*, etc.)
-                    if family == AF_LINK, name.hasPrefix("en"), isUp, let data = ifa.ifa_data {
-                        let ifData = data.assumingMemoryBound(to: if_data.self).pointee
-                        inBytes &+= UInt64(ifData.ifi_ibytes)
-                        outBytes &+= UInt64(ifData.ifi_obytes)
-                    }
-
-                    // Capture primary active physical IPv4 interface (prefer en0 Wi-Fi / first active en*)
-                    if family == AF_INET, name.hasPrefix("en"), isUp {
-                        let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                        let rawIP = sin.sin_addr.s_addr
-                        let ipHost = UInt32(bigEndian: rawIP)
-                        let isLinkLocal = ((ipHost >> 16) == 0xA9FE) // 169.254.x.x
-                        if !isLinkLocal && (primaryIf.isEmpty || name == "en0") {
-                            primaryIf = name
-                            if rawIP == cachedIPv4Raw && !cachedIPv4String.isEmpty {
-                                localIP = cachedIPv4String
-                            } else {
-                                var addrCopy = sin.sin_addr
-                                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                                if inet_ntop(AF_INET, &addrCopy, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                                    let ipStr = String(cString: buf)
-                                    cachedIPv4Raw = rawIP
-                                    cachedIPv4String = ipStr
-                                    localIP = ipStr
+                        if isEn && family == AF_LINK, let data = ifa.ifa_data {
+                            let ifData = data.assumingMemoryBound(to: if_data.self).pointee
+                            inBytes &+= UInt64(ifData.ifi_ibytes)
+                            outBytes &+= UInt64(ifData.ifi_obytes)
+                        } else if isEn && family == AF_INET {
+                            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                            let rawIP = sin.sin_addr.s_addr
+                            let ipHost = UInt32(bigEndian: rawIP)
+                            let isLinkLocal = ((ipHost >> 16) == 0xA9FE) // 169.254.x.x
+                            let isEn0 = (rawName[2] == 0x30 && rawName[3] == 0)
+                            if !isLinkLocal && (primaryIf.isEmpty || isEn0) {
+                                primaryIf = isEn0 ? "en0" : String(cString: rawName)
+                                if rawIP == cachedIPv4Raw && !cachedIPv4String.isEmpty {
+                                    localIP = cachedIPv4String
+                                } else {
+                                    var addrCopy = sin.sin_addr
+                                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                                    if inet_ntop(AF_INET, &addrCopy, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                                        let ipStr = String(cString: buf)
+                                        cachedIPv4Raw = rawIP
+                                        cachedIPv4String = ipStr
+                                        localIP = ipStr
+                                    }
                                 }
                             }
-                        }
-                    }
-
-                    // Detect Tailscale (100.64.0.0/10 CGNAT on utun*) or other active VPN (IPv4 on utun*)
-                    if family == AF_INET, name.hasPrefix("utun"), isUp {
-                        let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                        let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
-                        let octet1 = (ip >> 24) & 0xFF
-                        let octet2 = (ip >> 16) & 0xFF
-                        if octet1 == 100 && (octet2 >= 64 && octet2 <= 127) {
-                            tailscale = true
-                        } else if octet1 != 127 && octet1 != 169 {
-                            vpn = true
+                        } else if isUtun && family == AF_INET {
+                            let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                            let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
+                            let octet1 = (ip >> 24) & 0xFF
+                            let octet2 = (ip >> 16) & 0xFF
+                            if octet1 == 100 && (octet2 >= 64 && octet2 <= 127) {
+                                tailscale = true
+                            } else if octet1 != 127 && octet1 != 169 {
+                                vpn = true
+                            }
                         }
                     }
                 }
@@ -120,7 +121,7 @@ final class NetworkSampler {
         prevTime = now
 
         if (now - lastProxyPoll) >= 5.0 || lastProxyPoll == 0 {
-            cachedProxyActive = Self.isSystemProxyEnabled()
+            cachedProxyActive = isSystemProxyEnabled()
             lastProxyPoll = now
         }
 
@@ -137,14 +138,14 @@ final class NetworkSampler {
         )
     }
 
-    private static func isSystemProxyEnabled() -> Bool {
-        guard let cfDict = SCDynamicStoreCopyProxies(nil),
-              let dict = cfDict as? [String: Any] else {
+    private func isSystemProxyEnabled() -> Bool {
+        guard let cfDict = SCDynamicStoreCopyProxies(dynamicStore) else {
             return false
         }
-        let http = (dict[kSCPropNetProxiesHTTPEnable as String] as? Int ?? 0) == 1
-        let https = (dict[kSCPropNetProxiesHTTPSEnable as String] as? Int ?? 0) == 1
-        let socks = (dict[kSCPropNetProxiesSOCKSEnable as String] as? Int ?? 0) == 1
+        let dict = cfDict as NSDictionary
+        let http = (dict[kSCPropNetProxiesHTTPEnable as String] as? NSNumber)?.intValue == 1
+        let https = (dict[kSCPropNetProxiesHTTPSEnable as String] as? NSNumber)?.intValue == 1
+        let socks = (dict[kSCPropNetProxiesSOCKSEnable as String] as? NSNumber)?.intValue == 1
         return http || https || socks
     }
 }

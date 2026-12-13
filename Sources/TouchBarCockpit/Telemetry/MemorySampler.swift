@@ -3,7 +3,24 @@ import Darwin
 import CPrivateAPIs
 
 final class MemorySampler {
+    private let hostPort: mach_port_t = mach_host_self()
     let totalBytes: Double = Double(ProcessInfo.processInfo.physicalMemory)
+    private let totalGB: Double
+    private let pageSize: Double = Double(vm_kernel_page_size)
+    private var swapMIB: [Int32] = []
+
+    init() {
+        self.totalGB = totalBytes / 1_073_741_824.0
+        var mib = [Int32](repeating: 0, count: 4)
+        var len = mib.count
+        if sysctlnametomib("vm.swapusage", &mib, &len) == 0 && len > 0 {
+            self.swapMIB = Array(mib.prefix(len))
+        }
+    }
+
+    deinit {
+        mach_port_deallocate(mach_task_self_, hostPort)
+    }
 
     struct Sample {
         let usedGB: Double
@@ -24,12 +41,9 @@ final class MemorySampler {
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
         let kr = withUnsafeMutablePointer(to: &vmStats) { ptr in
             ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, intPtr, &count)
             }
         }
-
-        let pageSize = Double(vm_kernel_page_size)
-        let totalGB = totalBytes / 1_073_741_824.0
 
         var activeBytes = 0.0
         var wiredBytes = 0.0
@@ -57,7 +71,15 @@ final class MemorySampler {
         var swapSize = MemoryLayout<xsw_usage>.size
         var swapUsedGB = 0.0
         var swapTotalGB = 0.0
-        if sysctlbyname("vm.swapusage", &swapUsage, &swapSize, nil, 0) == 0 {
+        let swapOK: Bool
+        if !swapMIB.isEmpty {
+            swapOK = swapMIB.withUnsafeMutableBufferPointer { buf in
+                sysctl(buf.baseAddress, u_int(buf.count), &swapUsage, &swapSize, nil, 0) == 0
+            }
+        } else {
+            swapOK = sysctlbyname("vm.swapusage", &swapUsage, &swapSize, nil, 0) == 0
+        }
+        if swapOK {
             swapUsedGB = Double(swapUsage.xsu_used) / 1_073_741_824.0
             swapTotalGB = Double(swapUsage.xsu_total) / 1_073_741_824.0
         }
@@ -77,18 +99,31 @@ final class MemorySampler {
         )
     }
 
-    /// Zero-fork native top-RAM process sampler using libproc (`TBReadProcessSnapshots`).
+    /// Zero-fork, zero-ObjC-churn native top-RAM process sampler using libproc (`TBReadProcessSnapshotsRaw`).
     static func fetchTopRAMProcesses(limit: Int = 3) -> [(name: String, mb: Double)] {
-        let rows = TBReadProcessSnapshots()
-        var scored: [(name: String, mb: Double)] = []
-        scored.reserveCapacity(rows.count)
-        for row in rows {
-            guard let name = row["name"] as? String,
-                  let rss = (row["rss"] as? NSNumber)?.uint64Value,
-                  rss > 0 else { continue }
-            scored.append((name, Double(rss) / (1024.0 * 1024.0)))
+        let maxProcs: Int32 = 2048
+        var buffer = [TBProcessSnapshot](repeating: TBProcessSnapshot(), count: Int(maxProcs))
+        let count = Int(TBReadProcessSnapshotsRaw(&buffer, maxProcs))
+
+        var topIdxRSS: [(idx: Int, rss: UInt64)] = []
+        topIdxRSS.reserveCapacity(limit + 1)
+        for i in 0..<count {
+            let rss = buffer[i].rssBytes
+            guard rss > 0 else { continue }
+            if topIdxRSS.count < limit || rss > topIdxRSS[topIdxRSS.count - 1].rss {
+                topIdxRSS.append((i, rss))
+                topIdxRSS.sort { $0.rss > $1.rss }
+                if topIdxRSS.count > limit {
+                    topIdxRSS.removeLast()
+                }
+            }
         }
-        scored.sort { $0.mb > $1.mb }
-        return Array(scored.prefix(limit))
+        return topIdxRSS.map { item in
+            let name = withUnsafeBytes(of: buffer[item.idx].name) { raw -> String in
+                let ptr = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
+                return String(cString: ptr)
+            }
+            return (name, Double(item.rss) / (1024.0 * 1024.0))
+        }
     }
 }

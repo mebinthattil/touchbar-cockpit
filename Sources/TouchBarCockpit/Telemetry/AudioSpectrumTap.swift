@@ -17,13 +17,16 @@ final class AudioSpectrumTap {
     // Callback fired on main thread at ~20 FPS only while audio is active (or on active state transitions)
     var onUpdate: ((_ bands: [Float], _ isActive: Bool) -> Void)?
 
-    // CoreAudio handles
+    // CoreAudio handles (owned & mutated exclusively on `controlQueue` so main thread NEVER stalls on CoreAudio Mach IPC!)
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
     private var isTapRunning: Bool = false
     private var activeOutputDeviceID: AudioDeviceID = 0
     private let ioQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.audiotap", qos: .userInteractive)
+    private let controlQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.audiotap.ctrl", qos: .utility)
+    private var isCheckingActivity: Bool = false
+    private var isSuppressingSilence: Bool = false
 
     // Lock-free audio ring buffer (ARM64 release/acquire atomic cursor)
     private let ringBuffer: UnsafeMutablePointer<Float>
@@ -66,7 +69,7 @@ final class AudioSpectrumTap {
     private var suppressedSilentPIDs: Set<pid_t> = []
     private var suppressedAssertionIDs: Set<Int> = []
     private var routeChangeCooldownUntil: CFAbsoluteTime = 0
-    private var routeListenerInstalled: Bool = false
+    private var routeListenerBlock: AudioObjectPropertyListenerBlock?
 
     init() {
         ringBuffer = UnsafeMutablePointer<Float>.allocate(capacity: Self.ringMask + 1)
@@ -88,31 +91,53 @@ final class AudioSpectrumTap {
     /// Tears down the CoreAudio Process Tap immediately on output-device switches (e.g., removing AirPods),
     /// avoiding macOS `coreaudiod` CATap route-handover glitches and waiting 0.75s for the route/pause to settle.
     private func installRouteChangeListener() {
-        guard !routeListenerInstalled else { return }
-        routeListenerInstalled = true
+        guard routeListenerBlock == nil else { return }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            DispatchQueue.main
-        ) { [weak self] _, _ in
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             guard let self = self else { return }
             self.routeChangeCooldownUntil = CFAbsoluteTimeGetCurrent() + 0.75
             self.suppressedSilentPIDs.removeAll()
             self.suppressedAssertionIDs.removeAll()
             if self.isTapRunning {
-                self.stop()
+                self.stopOnControlQueue()
             }
             self.activeOutputDeviceID = 0
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            controlQueue,
+            block
+        ) == noErr {
+            routeListenerBlock = block
         }
     }
 
     deinit {
-        stop()
+        if let blk = routeListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                controlQueue,
+                blk
+            )
+            routeListenerBlock = nil
+        }
+        uiTimer?.invalidate()
+        uiTimer = nil
+        controlQueue.sync {
+            teardownAudioHandles()
+            isTapRunning = false
+        }
         if let setup = fftSetup {
             vDSP_destroy_fftsetup(setup)
         }
@@ -122,8 +147,17 @@ final class AudioSpectrumTap {
         ringWriteIndex.deallocate()
     }
 
-    // MARK: - Smart Idle-Gated Poll (Per-Process Output Tracking + Silence Auto-Teardown)
+    // MARK: - Smart Idle-Gated Poll (Runs Off-Main on `.utility` Queue — Zero Main-Thread CoreAudio/IOPM IPC!)
     func checkOutputActivity() {
+        controlQueue.async { [weak self] in
+            guard let self = self, !self.isCheckingActivity else { return }
+            self.isCheckingActivity = true
+            defer { self.isCheckingActivity = false }
+            self.checkOutputActivityOnControlQueue()
+        }
+    }
+
+    private func checkOutputActivityOnControlQueue() {
         // Wait for Bluetooth/Speaker route handover (and AirPods auto-pause) to fully settle before tapping
         if CFAbsoluteTimeGetCurrent() < routeChangeCooldownUntil {
             return
@@ -132,12 +166,11 @@ final class AudioSpectrumTap {
         let activeOutPIDs = Self.runningOutputProcessPIDs()
 
         // No OTHER process is outputting audio at all -> tear down tap immediately!
-        // (Avoids self-sustaining loop where our own global CATap kept DeviceIsRunningSomewhere == 1.)
         if activeOutPIDs.isEmpty {
             suppressedSilentPIDs.removeAll()
             suppressedAssertionIDs.removeAll()
             if isTapRunning || isAudioActive {
-                stop()
+                stopOnControlQueue()
             }
             activeOutputDeviceID = 0
             return
@@ -148,7 +181,7 @@ final class AudioSpectrumTap {
             suppressedSilentPIDs.removeAll()
             suppressedAssertionIDs.removeAll()
             if isTapRunning {
-                stop()
+                stopOnControlQueue()
             }
         }
 
@@ -173,20 +206,23 @@ final class AudioSpectrumTap {
         let unsuppressed = activeOutPIDs.subtracting(suppressedSilentPIDs)
         if !unsuppressed.isEmpty && !isTapRunning {
             activeOutputDeviceID = devID
-            start()
+            startOnControlQueue()
         }
     }
 
     /// Called when an external playback event occurs (e.g. Spotify/Apple Music notification or media play action)
     /// so any suppressed silent-holder PID is immediately re-checked.
     func nudgeWake() {
-        suppressedSilentPIDs.removeAll()
-        suppressedAssertionIDs.removeAll()
-        checkOutputActivity()
+        controlQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.suppressedSilentPIDs.removeAll()
+            self.suppressedAssertionIDs.removeAll()
+            self.checkOutputActivityOnControlQueue()
+        }
     }
 
-    // MARK: - Start / Stop CoreAudio Process Tap
-    func start() {
+    // MARK: - Start / Stop CoreAudio Process Tap (Executed on `controlQueue`)
+    private func startOnControlQueue() {
         guard !isTapRunning else { return }
         guard #available(macOS 14.2, *) else { return }
 
@@ -293,27 +329,51 @@ final class AudioSpectrumTap {
         }
 
         isTapRunning = true
-        tapStartTime = CFAbsoluteTimeGetCurrent()
-        lastSoundTime = 0
-        setUITimerCadence(fast: true)
+        let startTime = CFAbsoluteTimeGetCurrent()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.tapStartTime = startTime
+            self.lastSoundTime = 0
+            self.isSuppressingSilence = false
+            self.setUITimerCadence(fast: self.isWaveformVisible)
+        }
     }
 
     func stop() {
+        if Thread.isMainThread {
+            resetUIStateOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.resetUIStateOnMain()
+            }
+        }
+        controlQueue.async { [weak self] in
+            self?.stopOnControlQueue()
+        }
+    }
+
+    private func stopOnControlQueue() {
+        teardownAudioHandles()
+        isTapRunning = false
+        DispatchQueue.main.async { [weak self] in
+            self?.resetUIStateOnMain()
+        }
+    }
+
+    private func resetUIStateOnMain() {
         uiTimer?.invalidate()
         uiTimer = nil
         isTimerInFastMode = false
-        teardownAudioHandles()
-        isTapRunning = false
+        isSuppressingSilence = false
 
         let wasActive = isAudioActive
         isAudioActive = false
-        smoothedBands = Array(repeating: 0, count: Self.bandCount)
-        lastEmittedBands = Array(repeating: -1, count: Self.bandCount)
+        for i in 0..<Self.bandCount {
+            smoothedBands[i] = 0
+            lastEmittedBands[i] = -1
+        }
         if wasActive {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                self.onUpdate?(self.smoothedBands, false)
-            }
+            onUpdate?(smoothedBands, false)
         }
     }
 
@@ -354,7 +414,7 @@ final class AudioSpectrumTap {
         let wasVisible = self.isWaveformVisible
         self.isWaveformVisible = waveformVisible
         self.needsUniversalSignal = needsUniversalSignal
-        if isTapRunning {
+        if uiTimer != nil {
             if waveformVisible && !wasVisible && isAudioActive {
                 setUITimerCadence(fast: true)
             } else if !waveformVisible && isTimerInFastMode {
@@ -364,7 +424,7 @@ final class AudioSpectrumTap {
     }
 
     private func analyzeFrame() {
-        guard isTapRunning, let setup = fftSetup else { return }
+        guard uiTimer != nil, let setup = fftSetup else { return }
 
         // 1. Copy latest 512 samples from ring buffer (ARM64 acquire load)
         let endIdx = Int(TBAtomicLoadInt32(ringWriteIndex))
@@ -395,25 +455,31 @@ final class AudioSpectrumTap {
         if !shouldBeActive {
             if isAudioActive {
                 isAudioActive = false
-                smoothedBands = Array(repeating: 0, count: Self.bandCount)
-                lastEmittedBands = Array(repeating: -1, count: Self.bandCount)
+                for i in 0..<Self.bandCount {
+                    smoothedBands[i] = 0
+                    lastEmittedBands[i] = -1
+                }
                 onUpdate?(smoothedBands, false)
             }
             if isTimerInFastMode {
                 setUITimerCadence(fast: false)
             }
 
-            // Tear down the CoreAudio Process Tap completely after sustained digital silence so macOS
+            // Tear down the CoreAudio Process Tap off-main after sustained digital silence so macOS
             // turns OFF the "System Audio Recording" indicator and releases the coreaudiod sleep assertion.
             let silentFor = lastSoundTime > 0 ? (now - lastSoundTime) : (now - tapStartTime)
             let teardownThreshold: CFAbsoluteTime = lastSoundTime > 0 ? 6.0 : 4.0
-            if silentFor >= teardownThreshold {
-                let silentPIDs = Self.runningOutputProcessPIDs()
-                if !silentPIDs.isEmpty {
-                    suppressedSilentPIDs.formUnion(silentPIDs)
-                    suppressedAssertionIDs = Self.audioAssertionIDs(for: suppressedSilentPIDs)
+            if silentFor >= teardownThreshold && !isSuppressingSilence {
+                isSuppressingSilence = true
+                controlQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    let silentPIDs = Self.runningOutputProcessPIDs()
+                    if !silentPIDs.isEmpty {
+                        self.suppressedSilentPIDs.formUnion(silentPIDs)
+                        self.suppressedAssertionIDs = Self.audioAssertionIDs(for: self.suppressedSilentPIDs)
+                    }
+                    self.stopOnControlQueue()
                 }
-                stop()
             }
             return
         }
@@ -446,9 +512,17 @@ final class AudioSpectrumTap {
             }
         }
 
-        // Scale magnitudes to amplitude
+        // Scale magnitudes to amplitude & vectorized SIMD sqrt over active bins 1...120
         var scale = Float(1.0 / Float(n))
         vDSP_vsmul(magnitudes, 1, &scale, &magnitudes, 1, vDSP_Length(halfN))
+        var sqrtCount = Int32(min(120, halfN - 1))
+        if sqrtCount > 0 {
+            magnitudes.withUnsafeMutableBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    vvsqrtf(base + 1, base + 1, &sqrtCount)
+                }
+            }
+        }
 
         // 4. Aggregate into 6 musical log-spaced frequency bands (zero per-frame allocations!)
         var frameMax: Float = 0.001
@@ -457,7 +531,7 @@ final class AudioSpectrumTap {
             var sum: Float = 0
             var cnt: Float = 0
             for b in range where b < halfN {
-                sum += sqrtf(max(0, magnitudes[b]))
+                sum += magnitudes[b]
                 cnt += 1
             }
             let avg = cnt > 0 ? (sum / cnt) * weight : 0
@@ -486,8 +560,10 @@ final class AudioSpectrumTap {
         }
 
         if changed {
-            lastEmittedBands = smoothedBands
-            onUpdate?(smoothedBands, true)
+            for i in 0..<Self.bandCount {
+                lastEmittedBands[i] = smoothedBands[i]
+            }
+            onUpdate?(lastEmittedBands, true)
         }
     }
 

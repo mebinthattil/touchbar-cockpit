@@ -15,8 +15,10 @@ final class NumericTextRoller {
     }
 
     private struct GlyphInfo {
+        let ctFont: CTFont
         let glyph: CGGlyph
         let advance: CGFloat
+        let isPrimary: Bool
     }
 
     private final class FontGlyphCache {
@@ -24,6 +26,7 @@ final class NumericTextRoller {
         let descent: CGFloat
         let lineHeight: CGFloat
         var entries: [UInt16: GlyphInfo] = [:]
+        var multiFallbackWidths: [Character: CGFloat] = [:]
 
         init(font: NSFont) {
             self.ctFont = font as CTFont
@@ -45,13 +48,31 @@ final class NumericTextRoller {
             if CTFontGetGlyphsForCharacters(ctFont, &unichar, &glyph, 1), glyph != 0 {
                 var adv = CGSize.zero
                 CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &glyph, &adv, 1)
-                let g = GlyphInfo(glyph: glyph, advance: adv.width)
+                let g = GlyphInfo(ctFont: ctFont, glyph: glyph, advance: adv.width, isPrimary: true)
                 entries[code] = g
                 return g
-            } else {
-                entries[code] = GlyphInfo(glyph: 0, advance: 0)
-                return nil
             }
+            // Resolve fallback CTFont ONCE (e.g. ⚡, ☕, ✦, ✕) so we NEVER invoke UIFoundation NSCoreTypesetter per frame!
+            let s = String(ch) as CFString
+            let fallbackFont = CTFontCreateForString(ctFont, s, CFRange(location: 0, length: 1))
+            var fbGlyph: CGGlyph = 0
+            if CTFontGetGlyphsForCharacters(fallbackFont, &unichar, &fbGlyph, 1), fbGlyph != 0 {
+                var adv = CGSize.zero
+                CTFontGetAdvancesForGlyphs(fallbackFont, .horizontal, &fbGlyph, &adv, 1)
+                let g = GlyphInfo(ctFont: fallbackFont, glyph: fbGlyph, advance: adv.width, isPrimary: false)
+                entries[code] = g
+                return g
+            }
+            entries[code] = GlyphInfo(ctFont: ctFont, glyph: 0, advance: 0, isPrimary: false)
+            return nil
+        }
+
+        func fallbackWidth(for ch: Character, font: NSFont) -> CGFloat {
+            if let hit = multiFallbackWidths[ch] { return hit }
+            let w = (String(ch) as NSString).size(withAttributes: [.font: font]).width
+            if multiFallbackWidths.count >= 64 { multiFallbackWidths.removeAll(keepingCapacity: true) }
+            multiFallbackWidths[ch] = w
+            return w
         }
     }
 
@@ -79,6 +100,11 @@ final class NumericTextRoller {
 
     private var slots: [String: SlotState] = [:]
     private var fontCaches: [ObjectIdentifier: FontGlyphCache] = [:]
+    // Reusable scratch buffers for zero-allocation `drawStatic` & `drawCharsFast`
+    private var scratchGlyphs: [CGGlyph] = []
+    private var scratchPositions: [CGPoint] = []
+    private var scratchSecondary: [(CTFont, CGGlyph, CGFloat)] = []
+    private var scratchFallbacks: [(Character, CGFloat)] = []
     var onNeedsAnimation: (() -> Void)?
 
     private func glyphCache(for font: NSFont) -> FontGlyphCache {
@@ -104,6 +130,7 @@ final class NumericTextRoller {
     /// Returns disjoint dirty rects for ONLY currently-animating slots (avoids merging CPU + Clock into a 1004pt full-bar rect!).
     func activeDirtyRects(at now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> [NSRect] {
         var rects: [NSRect] = []
+        var expiredKeys: [String] = []
         for (key, st) in slots {
             guard st.previousText != nil else { continue }
             let elapsed = now - st.transitionStart
@@ -112,15 +139,18 @@ final class NumericTextRoller {
                     rects.append(st.dirtyRect)
                 }
             } else if elapsed >= Self.duration {
-                slots[key]?.previousText = nil
-                slots[key]?.cachedOldChars = []
+                expiredKeys.append(key)
             }
+        }
+        for key in expiredKeys {
+            slots[key]?.previousText = nil
+            slots[key]?.cachedOldChars = []
         }
         return rects
     }
 
-    /// Ultra-fast direct CoreText `CTFontDrawGlyphs` renderer for static labels & readouts
-    /// (skips UIFoundation `NSCoreTypesetter` + OpenType shaping; falls back cleanly for emoji/non-BMP glyphs).
+    /// Ultra-fast zero-allocation direct CoreText `CTFontDrawGlyphs` renderer for static labels & readouts
+    /// (skips UIFoundation `NSCoreTypesetter` + OpenType shaping; caches fallback CTFonts for symbols/emoji).
     func drawStatic(
         ctx: CGContext,
         text: String,
@@ -132,16 +162,62 @@ final class NumericTextRoller {
     ) {
         guard !text.isEmpty else { return }
         let cache = glyphCache(for: font)
-        let chars = Array(text)
-        let measured = Self.measureLayout(chars: chars, cache: cache, font: font)
+        let baselineY = y + cache.descent
+
+        scratchGlyphs.removeAll(keepingCapacity: true)
+        scratchPositions.removeAll(keepingCapacity: true)
+        scratchSecondary.removeAll(keepingCapacity: true)
+        scratchFallbacks.removeAll(keepingCapacity: true)
+
+        var x: CGFloat = 0
+        for ch in text {
+            if let g = cache.info(for: ch) {
+                if g.isPrimary {
+                    scratchGlyphs.append(g.glyph)
+                    scratchPositions.append(CGPoint(x: x, y: baselineY))
+                } else {
+                    scratchSecondary.append((g.ctFont, g.glyph, x))
+                }
+                x += g.advance
+            } else {
+                scratchFallbacks.append((ch, x))
+                x += cache.fallbackWidth(for: ch, font: font)
+            }
+        }
+
         let startX: CGFloat
         switch alignment {
         case .left:   startX = anchorX
-        case .right:  startX = anchorX - measured.totalWidth
-        case .center: startX = anchorX - measured.totalWidth / 2.0
+        case .right:  startX = anchorX - x
+        case .center: startX = anchorX - x / 2.0
         }
-        let xs = measured.offsets.map { startX + $0 }
-        drawCharsFast(ctx: ctx, chars: chars, xs: xs, y: y, cache: cache, font: font, color: color)
+
+        if startX != 0 {
+            for i in 0..<scratchPositions.count {
+                scratchPositions[i].x += startX
+            }
+        }
+
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        ctx.setFillColor(color.cgColor)
+        if !scratchGlyphs.isEmpty {
+            CTFontDrawGlyphs(cache.ctFont, scratchGlyphs, scratchPositions, scratchGlyphs.count, ctx)
+        }
+        if !scratchSecondary.isEmpty {
+            for (fbFont, fbGlyph, relX) in scratchSecondary {
+                var g = fbGlyph
+                var pt = CGPoint(x: startX + relX, y: baselineY)
+                CTFontDrawGlyphs(fbFont, &g, &pt, 1, ctx)
+            }
+        }
+        if !scratchFallbacks.isEmpty {
+            let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            for (ch, relX) in scratchFallbacks {
+                (String(ch) as NSString).draw(at: NSPoint(x: startX + relX, y: y), withAttributes: attrs)
+            }
+        }
+        ctx.restoreGState()
     }
 
     /// Draws numeric text with per-character rolling odometer transitions when the string changes.
@@ -247,7 +323,7 @@ final class NumericTextRoller {
                 existing.cachedCharXs = charXs
                 slots[key] = existing
                 state = existing
-            } else if existing.previousText == nil {
+            } else if existing.previousText == nil && existing.dirtyRect != clipRect {
                 existing.dirtyRect = clipRect
                 slots[key] = existing
                 state = existing
@@ -315,6 +391,7 @@ final class NumericTextRoller {
         var outPos: [CGPoint] = []
         var inGlyphs: [CGGlyph] = []
         var inPos: [CGPoint] = []
+        var secondaryDraws: [(CTFont, CGGlyph, CGFloat, CGFloat, CGFloat)] = []
         var fallbackDraws: [(Character, CGFloat, CGFloat, CGFloat)] = []
 
         solidGlyphs.reserveCapacity(newChars.count)
@@ -328,24 +405,36 @@ final class NumericTextRoller {
 
             if oldCh == newCh {
                 if let g = cache.info(for: newCh) {
-                    solidGlyphs.append(g.glyph)
-                    solidPos.append(CGPoint(x: cx, y: baseBaselineY))
+                    if g.isPrimary {
+                        solidGlyphs.append(g.glyph)
+                        solidPos.append(CGPoint(x: cx, y: baseBaselineY))
+                    } else {
+                        secondaryDraws.append((g.ctFont, g.glyph, cx, baseBaselineY, 1.0))
+                    }
                 } else {
                     fallbackDraws.append((newCh, cx, y, 1.0))
                 }
             } else {
                 if let oc = oldCh, outAlpha > 0.01 {
                     if let g = cache.info(for: oc) {
-                        outGlyphs.append(g.glyph)
-                        outPos.append(CGPoint(x: cx, y: outBaselineY))
+                        if g.isPrimary {
+                            outGlyphs.append(g.glyph)
+                            outPos.append(CGPoint(x: cx, y: outBaselineY))
+                        } else {
+                            secondaryDraws.append((g.ctFont, g.glyph, cx, outBaselineY, outAlpha))
+                        }
                     } else {
                         fallbackDraws.append((oc, cx, outY, outAlpha))
                     }
                 }
                 if inAlpha > 0.01 {
                     if let g = cache.info(for: newCh) {
-                        inGlyphs.append(g.glyph)
-                        inPos.append(CGPoint(x: cx, y: inBaselineY))
+                        if g.isPrimary {
+                            inGlyphs.append(g.glyph)
+                            inPos.append(CGPoint(x: cx, y: inBaselineY))
+                        } else {
+                            secondaryDraws.append((g.ctFont, g.glyph, cx, inBaselineY, inAlpha))
+                        }
                     } else {
                         fallbackDraws.append((newCh, cx, inY, inAlpha))
                     }
@@ -373,6 +462,14 @@ final class NumericTextRoller {
             ctx.setFillColor(color.withAlphaComponent(color.alphaComponent * inAlpha).cgColor)
             CTFontDrawGlyphs(cache.ctFont, inGlyphs, inPos, inGlyphs.count, ctx)
         }
+        if !secondaryDraws.isEmpty {
+            for (fbFont, fbGlyph, fx, fby, a) in secondaryDraws {
+                var g = fbGlyph
+                var pt = CGPoint(x: fx, y: fby)
+                ctx.setFillColor(color.withAlphaComponent(color.alphaComponent * a).cgColor)
+                CTFontDrawGlyphs(fbFont, &g, &pt, 1, ctx)
+            }
+        }
         for (ch, fx, fy, a) in fallbackDraws {
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
@@ -394,32 +491,42 @@ final class NumericTextRoller {
         color: NSColor
     ) {
         let baselineY = y + cache.descent
-        var glyphs: [CGGlyph] = []
-        var positions: [CGPoint] = []
-        var fallbacks: [(Character, CGFloat)] = []
-        glyphs.reserveCapacity(chars.count)
-        positions.reserveCapacity(chars.count)
+        scratchGlyphs.removeAll(keepingCapacity: true)
+        scratchPositions.removeAll(keepingCapacity: true)
+        scratchSecondary.removeAll(keepingCapacity: true)
+        scratchFallbacks.removeAll(keepingCapacity: true)
 
         for i in 0..<chars.count {
             let ch = chars[i]
             let cx = xs[i]
             if let g = cache.info(for: ch) {
-                glyphs.append(g.glyph)
-                positions.append(CGPoint(x: cx, y: baselineY))
+                if g.isPrimary {
+                    scratchGlyphs.append(g.glyph)
+                    scratchPositions.append(CGPoint(x: cx, y: baselineY))
+                } else {
+                    scratchSecondary.append((g.ctFont, g.glyph, cx))
+                }
             } else {
-                fallbacks.append((ch, cx))
+                scratchFallbacks.append((ch, cx))
             }
         }
 
         ctx.saveGState()
         ctx.textMatrix = .identity
-        if !glyphs.isEmpty {
-            ctx.setFillColor(color.cgColor)
-            CTFontDrawGlyphs(cache.ctFont, glyphs, positions, glyphs.count, ctx)
+        ctx.setFillColor(color.cgColor)
+        if !scratchGlyphs.isEmpty {
+            CTFontDrawGlyphs(cache.ctFont, scratchGlyphs, scratchPositions, scratchGlyphs.count, ctx)
         }
-        if !fallbacks.isEmpty {
+        if !scratchSecondary.isEmpty {
+            for (fbFont, fbGlyph, cx) in scratchSecondary {
+                var g = fbGlyph
+                var pt = CGPoint(x: cx, y: baselineY)
+                CTFontDrawGlyphs(fbFont, &g, &pt, 1, ctx)
+            }
+        }
+        if !scratchFallbacks.isEmpty {
             let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            for (ch, cx) in fallbacks {
+            for (ch, cx) in scratchFallbacks {
                 (String(ch) as NSString).draw(at: NSPoint(x: cx, y: y), withAttributes: attrs)
             }
         }
@@ -430,14 +537,12 @@ final class NumericTextRoller {
         var offsets: [CGFloat] = []
         offsets.reserveCapacity(chars.count)
         var x: CGFloat = 0
-        var fallbackAttrs: [NSAttributedString.Key: Any]? = nil
         for ch in chars {
             offsets.append(x)
             if let g = cache.info(for: ch) {
                 x += g.advance
             } else {
-                if fallbackAttrs == nil { fallbackAttrs = [.font: font] }
-                x += (String(ch) as NSString).size(withAttributes: fallbackAttrs!).width
+                x += cache.fallbackWidth(for: ch, font: font)
             }
         }
         return (offsets, x)

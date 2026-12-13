@@ -22,15 +22,6 @@ final class BrightnessController {
         return clamped
     }
 
-    @discardableResult
-    func stepDisplayBrightness(delta: Float) -> Float {
-        if TBIsAccessibilityTrusted(false) {
-            TBPostAuxKey(delta >= 0 ? 2 : 3, false) // NX_KEYTYPE_BRIGHTNESS_UP=2, DOWN=3
-            return getDisplayBrightness()
-        }
-        return setDisplayBrightness(getDisplayBrightness() + delta, showOSD: true)
-    }
-
     /// Fine-grained 1/64th native macOS HID brightness step (triggers real macOS 27 HUD!)
     func nudgeDisplayBrightnessFine(steps: Int) {
         guard steps != 0 else { return }
@@ -72,22 +63,4 @@ final class BrightnessController {
         }
         _ = setKeyboardBrightness(getKeyboardBrightness() + Float(steps) / 64.0, showOSD: true)
     }
-
-    func stepKeyboardBrightness(delta: Float) {
-        if TBIsAccessibilityTrusted(false) {
-            TBPostAuxKey(delta >= 0 ? 21 : 22, false) // NX_KEYTYPE_ILLUMINATION_UP=21, DOWN=22
-            return
-        }
-        TBStepKeyboardBrightness(delta)
-        TBShowKeyboardBrightnessOSD(TBGetKeyboardBrightness())
-    }
-
-    // Standard macOS HID Media Key constants
-    func mediaPlayPause() { TBPostMediaKey(16) } // NX_KEYTYPE_PLAY
-    func mediaNext()      { TBPostMediaKey(19) } // NX_KEYTYPE_FAST
-    func mediaPrevious()  { TBPostMediaKey(20) } // NX_KEYTYPE_REWIND
-
-    func triggerScreenshot() { TBTriggerScreenshotUI() }
-    func triggerSiri()       { TBTriggerSiri() }
-    func lockScreen()        { TBLockScreenImmediate() }
 }

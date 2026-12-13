@@ -14,10 +14,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let remoteAlertServer = RemoteAlertSocketServer()
 
     private var metrics = SystemMetrics()
+    private var telemetryMetrics = SystemMetrics()
     private let telemetryQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.telemetry", qos: .utility)
     private var isSamplingTelemetry: Bool = false
     private var telemetryTimer: Timer?
     private var fnFallbackPollTimer: Timer?
+    private lazy var activeMenuIcon: NSImage = Self.makeTouchBarMenuIcon(paused: false)
+    private lazy var pausedMenuIcon: NSImage = Self.makeTouchBarMenuIcon(paused: true)
     private var globalFlagsMonitor: Any?
     private var localFlagsMonitor: Any?
     private var globalKeyMonitor: Any?
@@ -37,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         metrics.eCoreCount = cpuSampler.eCoreCount
+        telemetryMetrics.eCoreCount = cpuSampler.eCoreCount
         setupStatusBar()
         setupCallbacks()
         setupSystemObservers()
@@ -138,7 +142,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         audioSpectrumTap.setVisibility(waveformVisible: waveformVisible, needsUniversalSignal: needsUnivSignal)
 
         if !paused && !asleep {
-            if currentTick % 2 == 0 || audioSpectrumTap.isAudioActive {
+            // 3s cadence is plenty: playback notifications call nudgeWake() immediately and analyzeFrame() handles silence fade-out in 1.25s.
+            if currentTick % 3 == 0 {
                 audioSpectrumTap.checkOutputActivity()
             }
             if currentTick % 2 == 0 {
@@ -146,108 +151,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        let baseMetrics = self.metrics
         telemetryQueue.async { [weak self] in
             guard let self = self, !self.isSamplingTelemetry else { return }
             self.isSamplingTelemetry = true
             defer { self.isSamplingTelemetry = false }
 
-            var m = baseMetrics
             let cpu = self.cpuSampler.sample()
             let mem = self.memorySampler.sample()
             let pwr = self.powerSampler.sample()
             let net = self.networkSampler.sample()
 
-            m.cpuTotal = cpu.total
-            m.cpuUser = cpu.user
-            m.cpuSystem = cpu.system
-            m.loadAvg1m = cpu.loadAvg1m
-            m.coreLoads = cpu.perCore
-            m.cpuHistory.append(cpu.total)
-            if m.cpuHistory.count > 48 {
-                m.cpuHistory.removeFirst(m.cpuHistory.count - 48)
-            }
+            self.telemetryMetrics.cpuTotal = cpu.total
+            self.telemetryMetrics.cpuUser = cpu.user
+            self.telemetryMetrics.cpuSystem = cpu.system
+            self.telemetryMetrics.loadAvg1m = cpu.loadAvg1m
+            self.telemetryMetrics.coreLoads = cpu.perCore
+            Self.appendCapped(&self.telemetryMetrics.cpuHistory, cpu.total, maxCount: 48)
 
-            m.memUsedGB = mem.usedGB
-            m.memTotalGB = mem.totalGB
-            m.memAppGB = mem.appGB
-            m.memWiredGB = mem.wiredGB
-            m.memCompressedGB = mem.compressedGB
-            m.memCachedGB = mem.cachedGB
-            m.memActiveFrac = mem.activeFrac
-            m.memWiredFrac = mem.wiredFrac
-            m.memCompressedFrac = mem.compressedFrac
-            m.swapUsedGB = mem.swapUsedGB
-            m.swapTotalGB = mem.swapTotalGB
+            self.telemetryMetrics.memUsedGB = mem.usedGB
+            self.telemetryMetrics.memTotalGB = mem.totalGB
+            self.telemetryMetrics.memAppGB = mem.appGB
+            self.telemetryMetrics.memWiredGB = mem.wiredGB
+            self.telemetryMetrics.memCompressedGB = mem.compressedGB
+            self.telemetryMetrics.memCachedGB = mem.cachedGB
+            self.telemetryMetrics.memActiveFrac = mem.activeFrac
+            self.telemetryMetrics.memWiredFrac = mem.wiredFrac
+            self.telemetryMetrics.memCompressedFrac = mem.compressedFrac
+            self.telemetryMetrics.swapUsedGB = mem.swapUsedGB
+            self.telemetryMetrics.swapTotalGB = mem.swapTotalGB
             let memPct = mem.totalGB > 0 ? min(100.0, max(0.0, (mem.usedGB / mem.totalGB) * 100.0)) : 0
-            m.memHistory.append(memPct)
-            if m.memHistory.count > 48 {
-                m.memHistory.removeFirst(m.memHistory.count - 48)
-            }
+            Self.appendCapped(&self.telemetryMetrics.memHistory, memPct, maxCount: 48)
 
-            m.powerWatts = pwr.systemDrawWatts
-            m.chargerInWatts = pwr.chargerInWatts
-            m.batteryNetWatts = pwr.batteryNetWatts
-            m.adapterMaxWatts = pwr.adapterMaxWatts
-            m.batteryPercent = pwr.batteryPercent
-            m.batteryHealthPct = pwr.batteryHealthPct
-            m.batteryCycleCount = pwr.batteryCycleCount
-            m.batteryTempC = pwr.batteryTempC
-            m.batteryVoltageV = pwr.batteryVoltageV
-            m.isPluggedIn = pwr.isPluggedIn
-            m.isCharging = pwr.isCharging
-            m.minutesRemaining = pwr.minutesRemaining
-            m.powerHistory.append(pwr.systemDrawWatts)
-            m.chargerInHistory.append(pwr.chargerInWatts)
-            if m.powerHistory.count > 48 {
-                m.powerHistory.removeFirst(m.powerHistory.count - 48)
-            }
-            if m.chargerInHistory.count > 48 {
-                m.chargerInHistory.removeFirst(m.chargerInHistory.count - 48)
-            }
+            self.telemetryMetrics.powerWatts = pwr.systemDrawWatts
+            self.telemetryMetrics.chargerInWatts = pwr.chargerInWatts
+            self.telemetryMetrics.batteryNetWatts = pwr.batteryNetWatts
+            self.telemetryMetrics.adapterMaxWatts = pwr.adapterMaxWatts
+            self.telemetryMetrics.batteryPercent = pwr.batteryPercent
+            self.telemetryMetrics.batteryHealthPct = pwr.batteryHealthPct
+            self.telemetryMetrics.batteryCycleCount = pwr.batteryCycleCount
+            self.telemetryMetrics.batteryTempC = pwr.batteryTempC
+            self.telemetryMetrics.batteryVoltageV = pwr.batteryVoltageV
+            self.telemetryMetrics.isPluggedIn = pwr.isPluggedIn
+            self.telemetryMetrics.isCharging = pwr.isCharging
+            self.telemetryMetrics.minutesRemaining = pwr.minutesRemaining
+            Self.appendCapped(&self.telemetryMetrics.powerHistory, pwr.systemDrawWatts, maxCount: 48)
+            Self.appendCapped(&self.telemetryMetrics.chargerInHistory, pwr.chargerInWatts, maxCount: 48)
 
-            m.netDownBps = net.downBps
-            m.netUpBps = net.upBps
-            m.netDownHistory.append(net.downBps)
-            m.netUpHistory.append(net.upBps)
-            if m.netDownHistory.count > 36 {
-                m.netDownHistory.removeFirst(m.netDownHistory.count - 36)
-            }
-            if m.netUpHistory.count > 36 {
-                m.netUpHistory.removeFirst(m.netUpHistory.count - 36)
-            }
-            m.primaryInterface = net.primaryInterface
-            m.localIPv4 = net.localIPv4
-            m.sessionDownBytes = net.sessionDownBytes
-            m.sessionUpBytes = net.sessionUpBytes
-            m.tailscaleActive = net.tailscaleActive
-            m.vpnActive = net.vpnActive
-            m.proxyActive = net.proxyActive
+            self.telemetryMetrics.netDownBps = net.downBps
+            self.telemetryMetrics.netUpBps = net.upBps
+            Self.appendCapped(&self.telemetryMetrics.netDownHistory, net.downBps, maxCount: 36)
+            Self.appendCapped(&self.telemetryMetrics.netUpHistory, net.upBps, maxCount: 36)
+            self.telemetryMetrics.primaryInterface = net.primaryInterface
+            self.telemetryMetrics.localIPv4 = net.localIPv4
+            self.telemetryMetrics.sessionDownBytes = net.sessionDownBytes
+            self.telemetryMetrics.sessionUpBytes = net.sessionUpBytes
+            self.telemetryMetrics.tailscaleActive = net.tailscaleActive
+            self.telemetryMetrics.vpnActive = net.vpnActive
+            self.telemetryMetrics.proxyActive = net.proxyActive
 
             if includeSlowSensors {
                 let th = self.thermalSampler.sample()
-                m.socTempC = th.socTempC
-                m.socPeakTempC = th.socPeakTempC
-                m.pCoreTempC = th.pCoreTempC
-                m.eCoreTempC = th.eCoreTempC
-                m.socClusterTempC = th.socClusterTempC
-                m.fanAvailable = th.fanAvailable
-                m.fanRPM = th.fanRPM
-                m.fanMinRPM = th.fanMinRPM
-                m.fanMaxRPM = th.fanMaxRPM
-                m.thermalStateRaw = th.thermalStateRaw
+                self.telemetryMetrics.socTempC = th.socTempC
+                self.telemetryMetrics.socPeakTempC = th.socPeakTempC
+                self.telemetryMetrics.pCoreTempC = th.pCoreTempC
+                self.telemetryMetrics.eCoreTempC = th.eCoreTempC
+                self.telemetryMetrics.socClusterTempC = th.socClusterTempC
+                self.telemetryMetrics.fanAvailable = th.fanAvailable
+                self.telemetryMetrics.fanRPM = th.fanRPM
+                self.telemetryMetrics.fanMinRPM = th.fanMinRPM
+                self.telemetryMetrics.fanMaxRPM = th.fanMaxRPM
+                self.telemetryMetrics.thermalStateRaw = th.thermalStateRaw
             }
-            if m.socTempC > 0 {
-                m.tempHistory.append(m.socTempC)
-                if m.tempHistory.count > 48 {
-                    m.tempHistory.removeFirst(m.tempHistory.count - 48)
-                }
+            if self.telemetryMetrics.socTempC > 0 {
+                Self.appendCapped(&self.telemetryMetrics.tempHistory, self.telemetryMetrics.socTempC, maxCount: 48)
             }
 
-            m.keepAwakeActive = keepAwake
-            m.timestamp = Date()
+            self.telemetryMetrics.keepAwakeActive = keepAwake
+            self.telemetryMetrics.timestamp = Date()
 
-            let snapshot = m
+            let snapshot = self.telemetryMetrics
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
                 var latest = snapshot
@@ -255,6 +237,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.metrics = latest
                 self.touchBarController.update(metrics: latest)
             }
+        }
+    }
+
+    @inline(__always)
+    private static func appendCapped(_ arr: inout [Double], _ val: Double, maxCount: Int) {
+        if arr.count < maxCount {
+            arr.append(val)
+        } else {
+            arr.removeFirst(arr.count - maxCount + 1)
+            arr.append(val)
         }
     }
 
@@ -496,16 +488,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         isScreenAsleep = true
         telemetryTimer?.invalidate()
         telemetryTimer = nil
+        fnFallbackPollTimer?.invalidate()
+        fnFallbackPollTimer = nil
         audioSpectrumTap.stop()
+        AudioController.shared.setPollingSuspended(true)
         touchBarController.setMascotAnimationAllowed(false)
     }
 
     @objc private func handleSystemWake() {
         isScreenAsleep = false
+        updateFnFallbackPolling()
         if !isPaused && telemetryTimer == nil {
             startTelemetryTimer()
         }
         guard !isPaused else { return }
+        AudioController.shared.setPollingSuspended(false)
         touchBarController.setMascotAnimationAllowed(true)
         agentMonitor.poll(forceStats: true, inspectorOpen: touchBarController.cockpitView.isAgentInspectorOpen)
         // Re-present slightly after wake so TouchBarServer is ready
@@ -563,7 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateStatusBarIcon() {
         guard let btn = statusItem?.button else { return }
-        btn.image = Self.makeTouchBarMenuIcon(paused: isPaused)
+        btn.image = isPaused ? pausedMenuIcon : activeMenuIcon
         btn.imagePosition = .imageOnly
     }
 
@@ -683,12 +680,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             telemetryTimer?.invalidate()
             telemetryTimer = nil
             audioSpectrumTap.stop()
+            AudioController.shared.setPollingSuspended(true)
             touchBarController.setMascotAnimationAllowed(false)
             touchBarController.dismiss()
             pauseMenuItem.title = "Resume Cockpit"
         } else {
             touchBarController.present()
             touchBarController.setMascotAnimationAllowed(true)
+            AudioController.shared.setPollingSuspended(false)
             sampleMetrics(includeSlowSensors: true)
             agentMonitor.poll(forceStats: true, inspectorOpen: false)
             startTelemetryTimer()
@@ -703,6 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pauseMenuItem.title = "Pause (Restore Native Bar)"
         updateStatusBarIcon()
         touchBarController.present()
+        AudioController.shared.setPollingSuspended(false)
         if telemetryTimer == nil {
             startTelemetryTimer()
         }

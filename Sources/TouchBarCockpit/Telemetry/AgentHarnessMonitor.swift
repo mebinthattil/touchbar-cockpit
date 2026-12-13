@@ -15,11 +15,15 @@ enum AgentHarness: String, CaseIterable {
         }
     }
 
+    private static let agyAccent = NSColor(calibratedRed: 0.30, green: 0.72, blue: 1.00, alpha: 1.0)
+    private static let claudeAccent = NSColor(calibratedRed: 0.90, green: 0.49, blue: 0.36, alpha: 1.0)
+    private static let codexAccent = NSColor(calibratedRed: 0.48, green: 0.60, blue: 1.00, alpha: 1.0)
+
     var accentColor: NSColor {
         switch self {
-        case .agy:    return NSColor(calibratedRed: 0.30, green: 0.72, blue: 1.00, alpha: 1.0)
-        case .claude: return NSColor(calibratedRed: 0.90, green: 0.49, blue: 0.36, alpha: 1.0)
-        case .codex:  return NSColor(calibratedRed: 0.48, green: 0.60, blue: 1.00, alpha: 1.0)
+        case .agy:    return Self.agyAccent
+        case .claude: return Self.claudeAccent
+        case .codex:  return Self.codexAccent
         }
     }
 
@@ -93,11 +97,23 @@ final class AgentHarnessMonitor {
     private var lastProcessScan: CFAbsoluteTime = 0
     private var lastStatsRefresh: [AgentHarness: CFAbsoluteTime] = [:]
     private var lastCodexLiveFetch: CFAbsoluteTime = 0
+    private var isFetchingCodexLimits: Bool = false
     private var cachedCodexLiveLimits: (plan: String, quotas: [AgentQuotaBar])? = nil
+    private var cachedAgySettingsModel: (mtime: TimeInterval, model: String) = (0, "")
+    private var cachedCodexConfigModel: (mtime: TimeInterval, model: String) = (0, "")
     private var hookActivityTimestamps: [AgentHarness: TimeInterval] = [:]
     private var waitingHarnesses: Set<AgentHarness> = []
     private var manualSelectedHarness: AgentHarness? = nil
     private var isScanning: Bool = false
+    private let codexFetchQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.codexlimits", qos: .utility)
+
+    // Pre-encoded ASCII byte needles for zero-String-roundtrip JSONL scanning
+    private static let needlePlannerResponse = Data("PLANNER_RESPONSE".utf8)
+    private static let needleInputTokens = Data("input_tokens".utf8)
+    private static let needleOutputTokensQuoted = Data("\"output_tokens\"".utf8)
+    private static let needleTurnContext = Data("turn_context".utf8)
+    private static let needleModelQuoted = Data("\"model\"".utf8)
+    private static let needleTokenCount = Data("token_count".utf8)
 
     // Per-file parse caches keyed by path so unchanged JSONL logs cost 0 bytes & 0% CPU on subsequent polls
     private struct CachedDayUsage {
@@ -125,7 +141,9 @@ final class AgentHarnessMonitor {
     private var dayFileCache: [String: CachedDayUsage] = [:]
     private var dayFileCacheOrder: [String] = []
     private var sessionParseCache: [String: CachedSessionParse] = [:]
+    private var sessionParseCacheOrder: [String] = []
     private let maxDayCacheEntries = 64
+    private let maxSessionCacheEntries = 16
 
     /// Called on main thread whenever active harness or stats update
     var onUpdate: ((AgentHarnessState) -> Void)?
@@ -206,10 +224,12 @@ final class AgentHarnessMonitor {
             return
         }
 
-        // Rank running harnesses by most recent activity timestamp
+        // Rank running harnesses by most recent activity timestamp (and reuse file lists for stats!)
         var activityByHarness: [AgentHarness: TimeInterval] = [:]
+        var discoveredFiles: [AgentHarness: [TimedFile]] = [:]
         for h in runningSet {
-            let fileMtime = latestActivityTimestamp(for: h)
+            let (fileMtime, files) = latestActivityAndFiles(for: h)
+            discoveredFiles[h] = files
             let hookTs = hookActivityTimestamps[h] ?? 0
             activityByHarness[h] = max(fileMtime, hookTs)
         }
@@ -244,7 +264,7 @@ final class AgentHarnessMonitor {
 
         var didChange = harnessChanged
         if needFullStats {
-            refreshStatsIfNeeded(for: chosen, force: true)
+            refreshStatsIfNeeded(for: chosen, force: true, prelistedFiles: discoveredFiles[chosen])
             didChange = true
         } else {
             var existing = state.statsByHarness[chosen] ?? AgentSessionStats(harness: chosen)
@@ -258,7 +278,7 @@ final class AgentHarnessMonitor {
             state.statsByHarness[chosen] = existing
         }
 
-        if didChange || inspectorOpen {
+        if didChange {
             let snap = state
             DispatchQueue.main.async { [weak self] in
                 self?.onUpdate?(snap)
@@ -266,7 +286,7 @@ final class AgentHarnessMonitor {
         }
     }
 
-    private func refreshStatsIfNeeded(for harness: AgentHarness, force: Bool) {
+    private func refreshStatsIfNeeded(for harness: AgentHarness, force: Bool, prelistedFiles: [TimedFile]? = nil) {
         let nowMono = CFAbsoluteTimeGetCurrent()
         if !force, let prev = lastStatsRefresh[harness], (nowMono - prev) < 3.0 {
             return
@@ -275,9 +295,9 @@ final class AgentHarnessMonitor {
 
         var stats: AgentSessionStats = autoreleasepool {
             switch harness {
-            case .agy:    return collectAgyStats()
-            case .claude: return collectClaudeStats()
-            case .codex:  return collectCodexStats()
+            case .agy:    return collectAgyStats(prelisted: prelistedFiles)
+            case .claude: return collectClaudeStats(prelisted: prelistedFiles)
+            case .codex:  return collectCodexStats(prelisted: prelistedFiles)
             }
         }
 
@@ -331,25 +351,30 @@ final class AgentHarnessMonitor {
     }
 
     // MARK: - Activity Timestamps
-    private func latestActivityTimestamp(for harness: AgentHarness) -> TimeInterval {
+    private func latestActivityAndFiles(for harness: AgentHarness) -> (mtime: TimeInterval, files: [TimedFile]) {
         var best: TimeInterval = 0
         switch harness {
         case .agy:
             best = max(best, fileModTime(path: "\(homeDir)/.cache/gw-panel/agy_status.json"))
-            if let newest = newestFile(matchingAgyTranscripts: true) {
+            let files = listAgyTranscripts()
+            if let newest = files.first {
                 best = max(best, newest.mtime)
             }
+            return (best, files)
         case .claude:
             best = max(best, fileModTime(path: "\(homeDir)/.cache/gw-panel/claude_status.json"))
-            if let newest = newestClaudeLog() {
+            let files = listClaudeProjectLogs()
+            if let newest = files.first {
                 best = max(best, newest.mtime)
             }
+            return (best, files)
         case .codex:
-            if let newest = newestCodexRollout() {
+            let files = listCodexRollouts()
+            if let newest = files.first {
                 best = max(best, newest.mtime)
             }
+            return (best, files)
         }
-        return best
     }
 
     private func computeActivityState(harness: AgentHarness, lastTs: TimeInterval, rawAgentState: String?) -> AgentActivityState {
@@ -367,17 +392,27 @@ final class AgentHarnessMonitor {
     }
 
     // MARK: - AGY (Antigravity) Collector
-    private func collectAgyStats() -> AgentSessionStats {
+    private func collectAgyStats(prelisted: [TimedFile]? = nil) -> AgentSessionStats {
         var s = AgentSessionStats(harness: .agy)
         let base = "\(homeDir)/.gemini/antigravity-cli"
         let statusPath = "\(homeDir)/.cache/gw-panel/agy_status.json"
         let statusDict = readJSONObject(at: statusPath)
         let statusMtime = fileModTime(path: statusPath)
 
-        // Baseline model from settings.json
-        if let cfg = readJSONObject(at: "\(base)/settings.json"),
-           let m = cfg["model"] as? String, !m.isEmpty {
-            s.modelName = m
+        // Baseline model from settings.json (cached by mtime -> 0 reads when unchanged)
+        let settingsPath = "\(base)/settings.json"
+        let settingsMtime = fileModTime(path: settingsPath)
+        if settingsMtime > 0 {
+            if settingsMtime != cachedAgySettingsModel.mtime {
+                var found = ""
+                if let cfg = readJSONObject(at: settingsPath), let m = cfg["model"] as? String {
+                    found = m
+                }
+                cachedAgySettingsModel = (settingsMtime, found)
+            }
+            if !cachedAgySettingsModel.model.isEmpty {
+                s.modelName = cachedAgySettingsModel.model
+            }
         }
 
         var rawAgentState: String? = nil
@@ -417,8 +452,8 @@ final class AgentHarnessMonitor {
             }
         }
 
-        // Parse latest transcript + 24h per-model usage
-        let transcripts = listAgyTranscripts()
+        // Parse latest transcript + 24h per-model usage (single-pass on active file, raw Data scan)
+        let transcripts = prelisted ?? listAgyTranscripts()
         let nowEpoch = Date().timeIntervalSince1970
         let cutoff24h = nowEpoch - 86400
         var latestMtime = statusMtime
@@ -435,24 +470,38 @@ final class AgentHarnessMonitor {
                 var sessOut = 0
                 var turns = 0
                 var foundModel = ""
-                if let text = readTailText(at: latest.path, maxBytes: 1_500_000) {
-                    for line in text.split(separator: "\n") {
-                        guard line.contains("PLANNER_RESPONSE"), line.contains("input_tokens"),
-                              let data = line.data(using: .utf8),
-                              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              (j["type"] as? String) == "PLANNER_RESPONSE" else { continue }
+                var fileModels: [String: Int] = [:]
+                var fileTot = 0
+                if let rawData = readTailData(at: latest.path, maxBytes: 1_500_000) {
+                    forEachJSONLLine(in: rawData) { lineData in
+                        guard lineData.range(of: Self.needlePlannerResponse) != nil,
+                              lineData.range(of: Self.needleInputTokens) != nil,
+                              let j = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                              (j["type"] as? String) == "PLANNER_RESPONSE" else { return }
                         if let m = j["model"] as? String, !m.isEmpty, foundModel.isEmpty {
                             foundModel = m
                         }
                         let inp = intVal(j["input_tokens"]) ?? 0
                         let cache = intVal(j["cache_read_tokens"]) ?? 0
                         let out = intVal(j["output_tokens"]) ?? 0
-                        if inp + cache + out > 0 {
+                        let tot = inp + cache + out
+                        if tot > 0 {
                             lastCtx = inp + cache
                             sessIn += inp
                             sessCache += cache
                             sessOut += out
                             turns += 1
+                            let within24h: Bool = {
+                                if let ts = j["created_at"] as? String, let epoch = parseISOEpoch(ts) {
+                                    return epoch >= cutoff24h
+                                }
+                                return true
+                            }()
+                            if within24h {
+                                let m = (j["model"] as? String) ?? (s.modelName.isEmpty ? "Gemini" : s.modelName)
+                                fileModels[m, default: 0] += tot
+                                fileTot += tot
+                            }
                         }
                     }
                 }
@@ -463,6 +512,10 @@ final class AgentHarnessMonitor {
                     primaryUsed: nil, primaryReset: nil, secondaryUsed: nil, secondaryReset: nil
                 )
                 cacheSessionParse(path: latest.path, value: parsed)
+                // Seed 24h cache from the exact same pass so we don't re-read this active file below!
+                if latest.mtime >= cutoff24h {
+                    cacheDayUsage(path: latest.path, value: CachedDayUsage(mtime: latest.mtime, size: latest.size, byModel: fileModels, total: fileTot))
+                }
             }
             if s.modelName.isEmpty && !parsed.modelName.isEmpty { s.modelName = parsed.modelName }
             if s.contextUsedTokens == 0 { s.contextUsedTokens = parsed.lastCtx }
@@ -486,14 +539,14 @@ final class AgentHarnessMonitor {
                 var fileModels: [String: Int] = [:]
                 var fileTot = 0
                 autoreleasepool {
-                    if let text = readTailText(at: item.path, maxBytes: 750_000) {
-                        for line in text.split(separator: "\n") {
-                            guard line.contains("PLANNER_RESPONSE"), line.contains("input_tokens"),
-                                  let data = line.data(using: .utf8),
-                                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                                  (j["type"] as? String) == "PLANNER_RESPONSE" else { continue }
+                    if let rawData = readTailData(at: item.path, maxBytes: 750_000) {
+                        forEachJSONLLine(in: rawData) { lineData in
+                            guard lineData.range(of: Self.needlePlannerResponse) != nil,
+                                  lineData.range(of: Self.needleInputTokens) != nil,
+                                  let j = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                                  (j["type"] as? String) == "PLANNER_RESPONSE" else { return }
                             if let ts = j["created_at"] as? String, let epoch = parseISOEpoch(ts), epoch < cutoff24h {
-                                continue
+                                return
                             }
                             let tot = (intVal(j["input_tokens"]) ?? 0) + (intVal(j["cache_read_tokens"]) ?? 0) + (intVal(j["output_tokens"]) ?? 0)
                             if tot > 0 {
@@ -533,7 +586,6 @@ final class AgentHarnessMonitor {
             ("gemini-argon-wtu-weekly", "ArgW")
         ]
         var bars: [AgentQuotaBar] = []
-        var usedKeys: Set<String> = []
         for (key, lbl) in ordered {
             guard let obj = q[key] as? [String: Any], (obj["disabled"] as? Bool) != true,
                   let pctRaw = normPct(obj["remaining_fraction"]) else { continue }
@@ -546,7 +598,6 @@ final class AgentHarnessMonitor {
             }
             if rst == "now" { pct = 100; rst = "" }
             bars.append(AgentQuotaBar(label: lbl, remainingPct: pct, resetText: rst))
-            usedKeys.insert(key)
         }
         // Prefer pools that actually have remaining < 100% or non-empty reset first so active pools show up!
         let activeFirst = bars.filter { $0.remainingPct < 100 || !$0.resetText.isEmpty }
@@ -554,13 +605,13 @@ final class AgentHarnessMonitor {
     }
 
     // MARK: - Claude Code Collector
-    private func collectClaudeStats() -> AgentSessionStats {
+    private func collectClaudeStats(prelisted: [TimedFile]? = nil) -> AgentSessionStats {
         var s = AgentSessionStats(harness: .claude)
         let statusPath = "\(homeDir)/.cache/gw-panel/claude_status.json"
         let statusDict = readJSONObject(at: statusPath)
         var latestMtime = fileModTime(path: statusPath)
 
-        let logs = listClaudeProjectLogs()
+        let logs = prelisted ?? listClaudeProjectLogs()
         let cutoff24h = Date().timeIntervalSince1970 - 86400
 
         var lastCtx = 0
@@ -583,16 +634,17 @@ final class AgentHarnessMonitor {
                 }
                 continue
             }
-            guard let text = readTailText(at: item.path, maxBytes: 1_500_000) else { continue }
+            guard let rawData = readTailData(at: item.path, maxBytes: 1_500_000) else { continue }
             var found = false
             var fModel = ""
             var fCtx = 0, fIn = 0, fCache = 0, fOut = 0, fTurns = 0
-            for line in text.split(separator: "\n") {
-                guard line.contains("\"output_tokens\""),
-                      let data = line.data(using: .utf8),
-                      let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            var fileModels: [String: Int] = [:]
+            var fileTot = 0
+            forEachJSONLLine(in: rawData) { lineData in
+                guard lineData.range(of: Self.needleOutputTokensQuoted) != nil,
+                      let j = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                       let msg = j["message"] as? [String: Any],
-                      let u = msg["usage"] as? [String: Any] else { continue }
+                      let u = msg["usage"] as? [String: Any] else { return }
                 found = true
                 if let m = msg["model"] as? String, !m.isEmpty {
                     fModel = m
@@ -606,6 +658,12 @@ final class AgentHarnessMonitor {
                 fCache += cr
                 fOut += out
                 fTurns += 1
+                let tot = inp + cc + cr + out
+                if tot > 0 {
+                    let m = (msg["model"] as? String) ?? (fModel.isEmpty ? "claude" : fModel)
+                    fileModels[m, default: 0] += tot
+                    fileTot += tot
+                }
             }
             cacheSessionParse(path: item.path, value: CachedSessionParse(
                 mtime: item.mtime, size: item.size, modelName: fModel,
@@ -613,6 +671,9 @@ final class AgentHarnessMonitor {
                 turns: fTurns, contextWindow: 0, planBadge: "",
                 primaryUsed: nil, primaryReset: nil, secondaryUsed: nil, secondaryReset: nil
             ))
+            if item.mtime >= cutoff24h {
+                cacheDayUsage(path: item.path, value: CachedDayUsage(mtime: item.mtime, size: item.size, byModel: fileModels, total: fileTot))
+            }
             if found {
                 if !fModel.isEmpty { s.modelName = fModel }
                 lastCtx = fCtx; sessIn = fIn; sessCache = fCache; sessOut = fOut; turns = fTurns
@@ -663,13 +724,12 @@ final class AgentHarnessMonitor {
                 var fileModels: [String: Int] = [:]
                 var fileTot = 0
                 autoreleasepool {
-                    if let text = readTailText(at: item.path, maxBytes: 750_000) {
-                        for line in text.split(separator: "\n") {
-                            guard line.contains("\"output_tokens\""),
-                                  let data = line.data(using: .utf8),
-                                  let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    if let rawData = readTailData(at: item.path, maxBytes: 750_000) {
+                        forEachJSONLLine(in: rawData) { lineData in
+                            guard lineData.range(of: Self.needleOutputTokensQuoted) != nil,
+                                  let j = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                                   let msg = j["message"] as? [String: Any],
-                                  let u = msg["usage"] as? [String: Any] else { continue }
+                                  let u = msg["usage"] as? [String: Any] else { return }
                             let tot = (intVal(u["input_tokens"]) ?? 0) + (intVal(u["cache_creation_input_tokens"]) ?? 0) + (intVal(u["cache_read_input_tokens"]) ?? 0) + (intVal(u["output_tokens"]) ?? 0)
                             if tot > 0 {
                                 let m = (msg["model"] as? String) ?? (s.modelName.isEmpty ? "claude" : s.modelName)
@@ -713,23 +773,34 @@ final class AgentHarnessMonitor {
     }
 
     // MARK: - Codex Collector
-    private func collectCodexStats() -> AgentSessionStats {
+    private func collectCodexStats(prelisted: [TimedFile]? = nil) -> AgentSessionStats {
         var s = AgentSessionStats(harness: .codex)
         s.contextWindowSize = 258_400
 
-        // Default model from ~/.codex/config.toml
-        if let cfgText = try? String(contentsOfFile: "\(homeDir)/.codex/config.toml", encoding: .utf8) {
-            for line in cfgText.split(separator: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("model =") {
-                    let val = trimmed.split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
-                    s.modelName = val.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                    break
+        // Default model from ~/.codex/config.toml (cached by mtime -> 0 reads when unchanged)
+        let codexCfgPath = "\(homeDir)/.codex/config.toml"
+        let codexCfgMtime = fileModTime(path: codexCfgPath)
+        if codexCfgMtime > 0 {
+            if codexCfgMtime != cachedCodexConfigModel.mtime {
+                var found = ""
+                if let cfgText = try? String(contentsOfFile: codexCfgPath, encoding: .utf8) {
+                    for line in cfgText.split(separator: "\n") {
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        if trimmed.hasPrefix("model =") {
+                            let val = trimmed.split(separator: "=", maxSplits: 1).last.map(String.init) ?? ""
+                            found = val.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+                            break
+                        }
+                    }
                 }
+                cachedCodexConfigModel = (codexCfgMtime, found)
+            }
+            if !cachedCodexConfigModel.model.isEmpty {
+                s.modelName = cachedCodexConfigModel.model
             }
         }
 
-        let rollouts = listCodexRollouts()
+        let rollouts = prelisted ?? listCodexRollouts()
         var latestMtime: TimeInterval = 0
         var primaryUsed: Double? = nil
         var primaryReset: Double? = nil
@@ -751,20 +822,19 @@ final class AgentHarnessMonitor {
                 lastCtx = hit.lastCtx; turns = hit.turns
                 primaryUsed = hit.primaryUsed; primaryReset = hit.primaryReset
                 secondaryUsed = hit.secondaryUsed; secondaryReset = hit.secondaryReset
-            } else if let text = readTailText(at: latest.path, maxBytes: 1_500_000) {
+            } else if let rawData = readTailData(at: latest.path, maxBytes: 1_500_000) {
                 var fModel = ""
                 var fWin = 0
                 var fPlan = ""
-                for line in text.split(separator: "\n") {
-                    if line.contains("turn_context"), line.contains("\"model\""),
-                       let data = line.data(using: .utf8),
-                       let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                forEachJSONLLine(in: rawData) { lineData in
+                    if lineData.range(of: Self.needleTurnContext) != nil,
+                       lineData.range(of: Self.needleModelQuoted) != nil,
+                       let j = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                        let p = j["payload"] as? [String: Any],
                        let m = p["model"] as? String, !m.isEmpty {
                         fModel = m
-                    } else if line.contains("token_count"),
-                              let data = line.data(using: .utf8),
-                              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    } else if lineData.range(of: Self.needleTokenCount) != nil,
+                              let j = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                               let p = j["payload"] as? [String: Any] {
                         turns += 1
                         if let info = p["info"] as? [String: Any] {
@@ -804,12 +874,30 @@ final class AgentHarnessMonitor {
             }
         }
 
-        // Refresh live Codex rate limits via codex app-server at most once per 60s
+        // Refresh live Codex rate limits asynchronously at most once per 60s (even on failure — never stalls monitor queue!)
         let nowMono = CFAbsoluteTimeGetCurrent()
-        if (nowMono - lastCodexLiveFetch) >= 60.0 || cachedCodexLiveLimits == nil {
+        if !isFetchingCodexLimits && (lastCodexLiveFetch == 0 || (nowMono - lastCodexLiveFetch) >= 60.0) {
+            isFetchingCodexLimits = true
             lastCodexLiveFetch = nowMono
-            if let live = fetchCodexLiveLimits() {
-                cachedCodexLiveLimits = live
+            codexFetchQueue.async { [weak self] in
+                guard let self = self else { return }
+                let live = self.fetchCodexLiveLimits()
+                self.queue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.isFetchingCodexLimits = false
+                    if let live = live {
+                        self.cachedCodexLiveLimits = live
+                        if self.state.activeHarness == .codex, var cur = self.state.statsByHarness[.codex] {
+                            if !live.plan.isEmpty { cur.planBadge = live.plan }
+                            if !live.quotas.isEmpty { cur.quotas = live.quotas }
+                            self.state.statsByHarness[.codex] = cur
+                            let snap = self.state
+                            DispatchQueue.main.async { [weak self] in
+                                self?.onUpdate?(snap)
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -870,9 +958,12 @@ final class AgentHarnessMonitor {
             return nil
         }
         defer {
+            try? stdinPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
             if proc.isRunning {
                 proc.terminate()
             }
+            proc.waitUntilExit()
         }
 
         let payload = """
@@ -887,23 +978,22 @@ final class AgentHarnessMonitor {
 
         let fd = stdoutPipe.fileHandleForReading.fileDescriptor
         let deadline = CFAbsoluteTimeGetCurrent() + 2.5
-        var buf = ""
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        var rawBuf = Data()
 
         while CFAbsoluteTimeGetCurrent() < deadline {
             var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
             let remMs = max(20, Int32((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0))
             let rc = Darwin.poll(&pfd, 1, remMs)
             if rc <= 0 { break }
-            var chunk = [UInt8](repeating: 0, count: 8192)
             let n = Darwin.read(fd, &chunk, chunk.count)
             if n <= 0 { break }
-            buf += String(decoding: chunk.prefix(n), as: UTF8.self)
-            while let nl = buf.firstIndex(of: "\n") {
-                let line = String(buf[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
-                buf = String(buf[buf.index(after: nl)...])
-                guard !line.isEmpty,
-                      let d = line.data(using: .utf8),
-                      let msg = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+            rawBuf.append(chunk, count: n)
+            while let nlIdx = rawBuf.firstIndex(of: 0x0A) {
+                let lineData = rawBuf.subdata(in: rawBuf.startIndex..<nlIdx)
+                rawBuf.removeSubrange(rawBuf.startIndex...nlIdx)
+                guard !lineData.isEmpty,
+                      let msg = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
                       intVal(msg["id"]) == 2,
                       let result = msg["result"] as? [String: Any],
                       let rl = result["rateLimits"] as? [String: Any] else { continue }
@@ -935,21 +1025,16 @@ final class AgentHarnessMonitor {
         let size: UInt64
     }
 
+    /// Zero-allocation POSIX `stat()` metadata check (eliminates macOS FileManager listxattr/getxattr/NSDictionary overhead!)
     private func fileMeta(path: String) -> (mtime: TimeInterval, size: UInt64)? {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let date = attrs[.modificationDate] as? Date else {
-            return nil
-        }
-        let sz = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        return (date.timeIntervalSince1970, sz)
+        var mtime: Double = 0
+        var size: UInt64 = 0
+        guard TBStatFileMeta(path, &mtime, &size) else { return nil }
+        return (mtime, size)
     }
 
     private func fileModTime(path: String) -> TimeInterval {
         return fileMeta(path: path)?.mtime ?? 0
-    }
-
-    private func newestFile(matchingAgyTranscripts: Bool) -> TimedFile? {
-        return listAgyTranscripts().first
     }
 
     private func listAgyTranscripts() -> [TimedFile] {
@@ -957,15 +1042,12 @@ final class AgentHarnessMonitor {
         let brainDir = "\(homeDir)/.gemini/antigravity-cli/brain"
         guard let entries = try? fm.contentsOfDirectory(atPath: brainDir) else { return [] }
         var out: [TimedFile] = []
+        out.reserveCapacity(entries.count)
         for entry in entries {
             let p = "\(brainDir)/\(entry)/.system_generated/logs/transcript.jsonl"
             if let meta = fileMeta(path: p) { out.append(TimedFile(path: p, mtime: meta.mtime, size: meta.size)) }
         }
         return out.sorted { $0.mtime > $1.mtime }
-    }
-
-    private func newestClaudeLog() -> TimedFile? {
-        return listClaudeProjectLogs().first
     }
 
     private func listClaudeProjectLogs() -> [TimedFile] {
@@ -982,10 +1064,6 @@ final class AgentHarnessMonitor {
             }
         }
         return out.sorted { $0.mtime > $1.mtime }
-    }
-
-    private func newestCodexRollout() -> TimedFile? {
-        return listCodexRollouts().first
     }
 
     private func listCodexRollouts() -> [TimedFile] {
@@ -1020,7 +1098,7 @@ final class AgentHarnessMonitor {
         return obj
     }
 
-    private func readTailText(at path: String, maxBytes: UInt64) -> String? {
+    private func readTailData(at path: String, maxBytes: UInt64) -> Data? {
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
         let end = fh.seekToEndOfFile()
@@ -1029,8 +1107,20 @@ final class AgentHarnessMonitor {
         } else {
             fh.seek(toFileOffset: 0)
         }
-        let data = fh.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        return fh.readDataToEndOfFile()
+    }
+
+    /// Scans raw UTF-8 JSONL bytes line-by-line without decoding a 1.5 MB Swift String or re-encoding lines.
+    private func forEachJSONLLine(in data: Data, _ body: (Data) -> Void) {
+        var cursor = data.startIndex
+        let end = data.endIndex
+        while cursor < end {
+            let lineEnd = data[cursor..<end].firstIndex(of: 0x0A) ?? end
+            if lineEnd > cursor {
+                body(data.subdata(in: cursor..<lineEnd))
+            }
+            cursor = lineEnd < end ? data.index(after: lineEnd) : end
+        }
     }
 
     // MARK: - Formatting & Conversion Helpers
@@ -1068,53 +1158,68 @@ final class AgentHarnessMonitor {
     }
 
     private func cacheSessionParse(path: String, value: CachedSessionParse) {
-        if sessionParseCache.count >= 16 && sessionParseCache[path] == nil {
-            sessionParseCache.removeAll(keepingCapacity: true)
+        if sessionParseCache[path] == nil {
+            sessionParseCacheOrder.append(path)
+            if sessionParseCacheOrder.count > maxSessionCacheEntries {
+                let evicted = sessionParseCacheOrder.removeFirst()
+                sessionParseCache.removeValue(forKey: evicted)
+            }
         }
         sessionParseCache[path] = value
     }
 
-    /// Lightweight zero-ICU ISO8601 UTC timestamp parser (e.g. `2026-12-10T04:26:21.123Z`), ~50x faster than ISO8601DateFormatter.
+    /// Lightweight zero-ICU, zero-allocation ISO8601 UTC timestamp parser (e.g. `2026-12-10T04:26:21.123Z`).
     private func parseISOEpoch(_ iso: String) -> TimeInterval? {
-        let bytes = Array(iso.utf8)
-        guard bytes.count >= 19 else { return nil }
-        func digit(_ idx: Int) -> Int? {
-            let b = bytes[idx]
-            return (b >= 48 && b <= 57) ? Int(b - 48) : nil
-        }
-        func num(_ start: Int, _ len: Int) -> Int? {
-            var acc = 0
-            for i in start..<(start + len) {
-                guard let d = digit(i) else { return nil }
-                acc = acc * 10 + d
+        var copy = iso
+        return copy.withUTF8 { bytes -> TimeInterval? in
+            guard bytes.count >= 19 else { return nil }
+            @inline(__always)
+            func digit(_ idx: Int) -> Int? {
+                let b = bytes[idx]
+                return (b >= 48 && b <= 57) ? Int(b - 48) : nil
             }
-            return acc
+            @inline(__always)
+            func num(_ start: Int, _ len: Int) -> Int? {
+                var acc = 0
+                for i in start..<(start + len) {
+                    guard let d = digit(i) else { return nil }
+                    acc = acc * 10 + d
+                }
+                return acc
+            }
+            guard let year = num(0, 4),
+                  let month = num(5, 2),
+                  let day = num(8, 2),
+                  let hour = num(11, 2),
+                  let minute = num(14, 2),
+                  let second = num(17, 2) else {
+                return nil
+            }
+            var t = tm()
+            t.tm_year = Int32(year - 1900)
+            t.tm_mon = Int32(month - 1)
+            t.tm_mday = Int32(day)
+            t.tm_hour = Int32(hour)
+            t.tm_min = Int32(minute)
+            t.tm_sec = Int32(second)
+            var epoch = Double(timegm(&t))
+            // Handle optional timezone offset (+HH:MM / -HH:MM)
+            var tzIdx: Int? = nil
+            for i in 19..<bytes.count {
+                if bytes[i] == 43 || bytes[i] == 45 {
+                    tzIdx = i
+                    break
+                }
+            }
+            if let tz = tzIdx,
+               tz + 5 < bytes.count,
+               let tzH = num(tz + 1, 2),
+               let tzM = num(tz + 4, 2) {
+                let offsetSec = Double(tzH * 3600 + tzM * 60)
+                epoch += (bytes[tz] == 43) ? -offsetSec : offsetSec
+            }
+            return epoch
         }
-        guard let year = num(0, 4),
-              let month = num(5, 2),
-              let day = num(8, 2),
-              let hour = num(11, 2),
-              let minute = num(14, 2),
-              let second = num(17, 2) else {
-            return nil
-        }
-        var t = tm()
-        t.tm_year = Int32(year - 1900)
-        t.tm_mon = Int32(month - 1)
-        t.tm_mday = Int32(day)
-        t.tm_hour = Int32(hour)
-        t.tm_min = Int32(minute)
-        t.tm_sec = Int32(second)
-        var epoch = Double(timegm(&t))
-        // Handle optional timezone offset (+HH:MM / -HH:MM)
-        if let tzIdx = bytes.dropFirst(19).firstIndex(where: { $0 == 43 || $0 == 45 }),
-           tzIdx + 5 < bytes.count,
-           let tzH = num(tzIdx + 1, 2),
-           let tzM = num(tzIdx + 4, 2) {
-            let offsetSec = Double(tzH * 3600 + tzM * 60)
-            epoch += (bytes[tzIdx] == 43) ? -offsetSec : offsetSec
-        }
-        return epoch
     }
 
     private func formatDuration(_ secs: Double) -> String {

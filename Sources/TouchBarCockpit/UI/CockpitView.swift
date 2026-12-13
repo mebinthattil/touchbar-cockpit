@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import ImageIO
 import CPrivateAPIs
 
@@ -102,6 +103,7 @@ final class CockpitView: NSView {
         let x: CGFloat
         let width: CGFloat
         let syllableOffsets: [(startX: CGFloat, endX: CGFloat)]
+        let ctLine: CTLine
     }
 
     private var currentLyricsKey: String = ""
@@ -284,7 +286,19 @@ final class CockpitView: NSView {
     ]
 
     private var tintedSymbolCache: [String: NSImage] = [:]
+    private var tintedSymbolCacheOrder: [String] = []
     private var truncateCache: [String: String] = [:]
+    private var textWidthCache: [String: CGFloat] = [:]
+    private var airpodsToastCardRectCached: CGRect = .zero
+    private var cachedClockEpochSec: Int = -1
+    private var cachedClockTimeStr: String = ""
+    private var cachedClockDayStr: String = ""
+    private var cachedWaveformPaletteKey: UInt32 = 0
+    private var cachedWaveformPalette: [NSColor] = waveformPalette
+    private var cachedMatrixPaletteKey: UInt32 = 0
+    private var cachedMatrixLitPalette: [(r: CGFloat, g: CGFloat, b: CGFloat)] = []
+    private var cachedMatrixSparkRGB: (CGFloat, CGFloat, CGFloat) = (1, 1, 1)
+    private var matrixDormantRectsScratch: [CGRect] = []
     private static var fontCache: [String: NSFont] = [:]
     private static let rgbColorSpace = CGColorSpaceCreateDeviceRGB()
     private static let wordSweepGradient: CGGradient? = {
@@ -338,7 +352,6 @@ final class CockpitView: NSView {
 
     // Callbacks
     var onToggleKeepAwake: (() -> Void)?
-    var onOpenFanControl: (() -> Void)?
 
     // MARK: - Init
     override init(frame frameRect: NSRect) {
@@ -366,12 +379,69 @@ final class CockpitView: NSView {
 
     // MARK: - Public Updates
     func update(metrics: SystemMetrics) {
+        let prev = self.metrics
         self.metrics = metrics
-        // Redraw live 1 Hz cockpit OR open Expanded Inspector; skip when Media/Slider/Flash covers it
+        // Redraw ONLY changed home panels (or relevant live inspectors; skip AirPods/Agent inspectors that show 0 SystemMetrics!)
         switch activeHUD {
         case .none:
-            needsDisplay = true
+            let r = panelRects(for: bounds)
+            // Panel 1: CPU sparkline advances every 1 Hz tick
+            setNeedsDisplay(r.cpu)
+
+            // Panel 2: RAM (only dirty when displayed values or bar fractions visibly change)
+            let ramChanged = Int(round(prev.memUsedGB * 10)) != Int(round(metrics.memUsedGB * 10))
+                || Int(round(prev.swapUsedGB * 10)) != Int(round(metrics.swapUsedGB * 10))
+                || abs(prev.memActiveFrac - metrics.memActiveFrac) > 0.003
+                || abs(prev.memWiredFrac - metrics.memWiredFrac) > 0.003
+                || abs(prev.memCompressedFrac - metrics.memCompressedFrac) > 0.003
+            if ramChanged {
+                setNeedsDisplay(r.ram)
+            }
+
+            // Panel 3: Thermal (only sampled on even ticks; when split for harness, dirty ONLY left thermal half!)
+            let thermalChanged = Int(round(prev.socTempC)) != Int(round(metrics.socTempC))
+                || Int(round(prev.fanRPM)) != Int(round(metrics.fanRPM))
+                || prev.fanAvailable != metrics.fanAvailable
+            if thermalChanged && waitingAgentName == nil {
+                if agentState.activeHarness != nil {
+                    let splitX = thermalSplitX(in: r.thermal)
+                    setNeedsDisplay(NSRect(x: r.thermal.minX, y: r.thermal.minY, width: splitX - r.thermal.minX, height: r.thermal.height))
+                } else {
+                    setNeedsDisplay(r.thermal)
+                }
+            }
+
+            // Panel 4: Power
+            let powerChanged = Int(round(prev.powerWatts * 10)) != Int(round(metrics.powerWatts * 10))
+                || Int(round(prev.chargerInWatts * 10)) != Int(round(metrics.chargerInWatts * 10))
+                || prev.batteryPercent != metrics.batteryPercent
+                || prev.isPluggedIn != metrics.isPluggedIn
+                || prev.isCharging != metrics.isCharging
+                || prev.minutesRemaining != metrics.minutesRemaining
+            if powerChanged {
+                setNeedsDisplay(r.power)
+            }
+
+            // Panel 5: Network (only dirty left 70% network half when split for AirPods, leaving AirPods 30% untouched!)
+            if connectedAirPodsName != nil {
+                let splitX = floor(r.network.minX + r.network.width * 0.70)
+                setNeedsDisplay(NSRect(x: r.network.minX, y: r.network.minY, width: splitX - r.network.minX, height: r.network.height))
+            } else {
+                setNeedsDisplay(r.network)
+            }
+
+            // Panel 6: Clock (skip when live waveform is already driving this slot)
+            let prevSec = Int(prev.timestamp.timeIntervalSince1970)
+            let curSec = Int(metrics.timestamp.timeIntervalSince1970)
+            if !isAudioPlaying && (prevSec != curSec || prev.keepAwakeActive != metrics.keepAwakeActive) {
+                setNeedsDisplay(r.clock)
+            }
+
         case .inspector(let kind):
+            // AirPods and Agent Inspectors render zero SystemMetrics fields -> 0 wasted 1 Hz redraws!
+            if kind == .airpods || kind == .agent {
+                return
+            }
             inspectorTickCount += 1
             if inspectorTickCount % 2 == 0 {
                 if kind == .cpu {
@@ -775,13 +845,14 @@ final class CockpitView: NSView {
         airpodsToastRestoreInspector = previousInspector
 
         let start = CFAbsoluteTimeGetCurrent()
+        airpodsToastCardRectCached = airPodsToastCardRect(name: deviceName, battery: battery)
         activeHUD = .airpodsToast(name: deviceName, battery: battery, startTime: start, duration: duration)
         configureMascotTimer()
         needsDisplay = true
 
         // 60 FPS animation timer: full-bar during 0.36s entrance & 0.38s exit ease, partial-rect during steady middle!
         let animTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-            guard let self = self, case .airpodsToast(let n, let b, let t0, let dur) = self.activeHUD else {
+            guard let self = self, case .airpodsToast(_, _, let t0, let dur) = self.activeHUD else {
                 t.invalidate()
                 self?.airpodsAnimTimer = nil
                 return
@@ -795,9 +866,9 @@ final class CockpitView: NSView {
             if elapsed <= 0.38 || elapsed >= (dur - 0.40) {
                 self.needsDisplay = true
             } else {
-                // Fast-path: dirty ONLY the rotating AirPods slot inside the centered card!
-                let cardRect = self.airPodsToastCardRect(name: n, battery: b)
-                let animRect = NSRect(x: cardRect.minX + 10, y: 1, width: 60, height: self.bounds.height - 2)
+                // Fast-path: dirty ONLY the rotating AirPods sprite inside the cached centered card!
+                let cardRect = self.airpodsToastCardRectCached
+                let animRect = NSRect(x: cardRect.minX + 10, y: 1, width: 58, height: self.bounds.height - 2)
                 self.setNeedsDisplay(animRect)
             }
         }
@@ -1151,8 +1222,6 @@ final class CockpitView: NSView {
         airpodsToastBackdrop = nil
         airpodsToastRestoreMedia = false
         airpodsToastRestoreInspector = nil
-        airpodsPressedMode = nil
-        airpodsClosePressed = false
         AudioController.shared.stopObservingAirPodsControl()
         mediaAccentTimer?.invalidate()
         mediaAccentTimer = nil
@@ -1409,32 +1478,47 @@ final class CockpitView: NSView {
         homeArtFlashTimer?.invalidate()
 
         let duration = Self.homeArtFlashDuration
-        let clockRect = panelRects(for: bounds).clock
+        let fadeInEnd: TimeInterval = 0.36
+        let fadeOutStart: TimeInterval = max(fadeInEnd, duration - 0.44)
         if case .none = activeHUD {
-            setNeedsDisplay(clockRect)
+            setNeedsDisplay(panelRects(for: bounds).clock)
         }
 
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
-            guard let self = self else { t.invalidate(); return }
-            let elapsed = CFAbsoluteTimeGetCurrent() - self.homeArtFlashStart
-            if elapsed >= duration {
-                t.invalidate()
-                self.homeArtFlashTimer = nil
-                self.homeArtFlashImage = nil
-                self.homeArtFlashStart = 0
+        // Phase 1: 30 FPS fade-in -> Phase 2: 0-wakeup one-shot sleep during static hold -> Phase 3: 30 FPS fade-out
+        func startBurstTimer() {
+            let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] t in
+                guard let self = self else { t.invalidate(); return }
+                let elapsed = CFAbsoluteTimeGetCurrent() - self.homeArtFlashStart
+                if elapsed >= duration {
+                    t.invalidate()
+                    self.homeArtFlashTimer = nil
+                    self.homeArtFlashImage = nil
+                    self.homeArtFlashStart = 0
+                    if case .none = self.activeHUD {
+                        self.setNeedsDisplay(self.panelRects(for: self.bounds).clock)
+                    }
+                    return
+                }
                 if case .none = self.activeHUD {
                     self.setNeedsDisplay(self.panelRects(for: self.bounds).clock)
                 }
-                return
+                if elapsed > fadeInEnd && elapsed < fadeOutStart {
+                    t.invalidate()
+                    let holdRem = max(0.05, fadeOutStart - elapsed)
+                    let holdTimer = Timer(timeInterval: holdRem, repeats: false) { [weak self] _ in
+                        guard let self = self, self.homeArtFlashImage != nil else { return }
+                        startBurstTimer()
+                    }
+                    holdTimer.tolerance = 0.02
+                    RunLoop.main.add(holdTimer, forMode: .common)
+                    self.homeArtFlashTimer = holdTimer
+                }
             }
-            // Only redraw during smooth fade-in (0..0.35s) and fade-out (2.35..2.80s); hold phase is static!
-            if case .none = self.activeHUD, (elapsed <= 0.36 || elapsed >= (duration - 0.45)) {
-                self.setNeedsDisplay(self.panelRects(for: self.bounds).clock)
-            }
+            timer.tolerance = 0.008
+            RunLoop.main.add(timer, forMode: .common)
+            homeArtFlashTimer = timer
         }
-        timer.tolerance = 0.008
-        RunLoop.main.add(timer, forMode: .common)
-        homeArtFlashTimer = timer
+        startBurstTimer()
     }
 
     private func resolvedMediaAccent(at now: CFAbsoluteTime) -> NSColor {
@@ -1921,19 +2005,16 @@ final class CockpitView: NSView {
             }
 
             let r = self.mediaOverlayRects(for: self.bounds)
-            var dirty = NSRect.zero
+            // Mark each zone as a disjoint dirty rect so left meta + right scrubber never force redraws of stationary middle lyrics!
             let scrubberDue = (self.mediaMarqueeTickCount % scrubberRedrawEvery == 0) || secondTicked
             if scrubberDue {
-                dirty = dirty.isEmpty ? r.scrubberHit : dirty.union(r.scrubberHit)
+                self.setNeedsDisplay(r.scrubberHit)
             }
             if metaMarquee && (!wordAnim || self.mediaMarqueeTickCount % 2 == 0) {
-                dirty = dirty.isEmpty ? r.meta : dirty.union(r.meta)
+                self.setNeedsDisplay(r.meta)
             }
             if ((lineMarquee || wordAnim) || lyricChanged) && r.lyrics.width > 0 {
-                dirty = dirty.isEmpty ? r.lyrics : dirty.union(r.lyrics)
-            }
-            if !dirty.isEmpty {
-                self.setNeedsDisplay(dirty)
+                self.setNeedsDisplay(r.lyrics)
             }
         }
         tick.tolerance = wordAnim ? 0.002 : ((matrixAnim || metaMarquee || lineMarquee) ? 0.006 : (hasLyrics ? 0.03 : 0.08))
@@ -3063,7 +3144,7 @@ final class CockpitView: NSView {
             airpodsClosePressed = false
             airpodsControlSnapshot = AudioController.shared.readAirPodsControlSnapshot()
             AudioController.shared.refreshConnectedAirPodsBatteryNow()
-            AudioController.shared.startObservingAirPodsControl { [weak self] snap in
+            AudioController.shared.startObservingAirPodsControl(deviceID: airpodsControlSnapshot?.deviceID) { [weak self] snap in
                 guard let self = self, case .inspector(.airpods) = self.activeHUD else { return }
                 if let snap = snap {
                     self.airpodsControlSnapshot = snap
@@ -3219,22 +3300,24 @@ final class CockpitView: NSView {
     private func panelRects(for rect: NSRect) -> PanelRects {
         let w = rect.width
         let h = rect.height
-        // Rebalanced weights: textless harness logo reclaims space from Thermal and gives it to Network + real AirPods icons!
-        let weights: [CGFloat] = [0.222, 0.158, 0.165, 0.162, 0.208, 0.085]
-        var x: CGFloat = 0
-        var frames: [NSRect] = []
-        for (i, weight) in weights.enumerated() {
-            let pw = (i == weights.count - 1) ? (w - x) : floor(w * weight)
-            frames.append(NSRect(x: x, y: 0, width: pw, height: h))
-            x += pw
-        }
+        // Zero-allocation direct geometry (rebalanced weights: textless harness logo gives space to Network + AirPods!)
+        let w0 = floor(w * 0.222)
+        let w1 = floor(w * 0.158)
+        let w2 = floor(w * 0.165)
+        let w3 = floor(w * 0.162)
+        let w4 = floor(w * 0.208)
+        let x1 = w0
+        let x2 = x1 + w1
+        let x3 = x2 + w2
+        let x4 = x3 + w3
+        let x5 = x4 + w4
         return PanelRects(
-            cpu: frames[0],
-            ram: frames[1],
-            thermal: frames[2],
-            power: frames[3],
-            network: frames[4],
-            clock: frames[5]
+            cpu: NSRect(x: 0, y: 0, width: w0, height: h),
+            ram: NSRect(x: x1, y: 0, width: w1, height: h),
+            thermal: NSRect(x: x2, y: 0, width: w2, height: h),
+            power: NSRect(x: x3, y: 0, width: w3, height: h),
+            network: NSRect(x: x4, y: 0, width: w4, height: h),
+            clock: NSRect(x: x5, y: 0, width: w - x5, height: h)
         )
     }
 
@@ -3299,7 +3382,7 @@ final class CockpitView: NSView {
 
         case .airpodsToast(let name, let battery, let startTime, let duration):
             let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
-            drawAirPodsBatteryToast(ctx: ctx, name: name, battery: battery, elapsed: now - startTime, duration: duration)
+            drawAirPodsBatteryToast(ctx: ctx, name: name, battery: battery, elapsed: now - startTime, duration: duration, dirtyRect: dirtyRect)
             return
 
         case .inspector(let kind):
@@ -3549,7 +3632,7 @@ final class CockpitView: NSView {
 
         // Segmented Memory Bar (Active / Wired / Compressed)
         let barRect = CGRect(x: rect.minX + padX, y: 5, width: innerW, height: 7)
-        if dirtyRect.intersects(barRect) {
+        if regionNeedsDraw(barRect, dirtyRect: dirtyRect) {
             let clipPath = CGPath(roundedRect: barRect, cornerWidth: 3, cornerHeight: 3, transform: nil)
             ctx.saveGState()
             ctx.addPath(clipPath)
@@ -3622,7 +3705,7 @@ final class CockpitView: NSView {
             let mascotRect = NSRect(x: splitX + 1, y: rect.minY, width: max(20, rect.maxX - splitX - 1), height: rect.height)
 
             // Left Half: Compact M2 Temp + Fan RPM + Dual Micro-Bars (skip if only right mascot slot is dirty!)
-            if dirtyRect.intersects(leftRect) {
+            if regionNeedsDraw(leftRect, dirtyRect: dirtyRect) {
                 let padX: CGFloat = 6.0
                 let innerW = max(24, leftRect.width - padX * 2)
                 drawRollingNumeric(ctx: ctx, key: "home.temp", text: tempStr, anchorX: leftRect.minX + padX, y: 16.0, alignment: .left, size: 10.5, weight: .bold, color: tempColor)
@@ -3638,16 +3721,18 @@ final class CockpitView: NSView {
                 drawTextRight(compactFan, rightX: leftRect.maxX - padX, y: 16.5, size: 8.5, weight: .medium, color: fanColor, mono: true)
 
                 let barsArea = NSRect(x: leftRect.minX + padX, y: 3.5, width: innerW, height: 9.0)
-                if dirtyRect.intersects(barsArea) {
+                if regionNeedsDraw(barsArea, dirtyRect: dirtyRect) {
                     drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
                     drawRoundedBar(ctx: ctx, rect: CGRect(x: leftRect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
                 }
             }
 
-            drawDivider(ctx: ctx, x: splitX, height: rect.height)
+            if regionNeedsDraw(NSRect(x: splitX, y: rect.minY, width: 1, height: rect.height), dirtyRect: dirtyRect) {
+                drawDivider(ctx: ctx, x: splitX, height: rect.height)
+            }
 
             // Right Half: Official Static Logo (AGY / Codex) or Animated Clawd Mascot (Claude Code)
-            if dirtyRect.intersects(mascotRect) {
+            if regionNeedsDraw(mascotRect, dirtyRect: dirtyRect) {
                 let actState = agentState.activeStats?.activityState ?? .idle
                 let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
                 AgentMascotRenderer.drawMascot(ctx: ctx, in: mascotRect, harness: harness, state: actState, time: now)
@@ -3671,7 +3756,7 @@ final class CockpitView: NSView {
 
         // Dual micro-bars: Top = Temp (30..100C), Bottom = Fan RPM %
         let barsArea = NSRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 9.0)
-        if dirtyRect.intersects(barsArea) {
+        if regionNeedsDraw(barsArea, dirtyRect: dirtyRect) {
             drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 8.5, width: innerW, height: 3.5), fraction: tempFrac, fillColor: tempColor)
             drawRoundedBar(ctx: ctx, rect: CGRect(x: rect.minX + padX, y: 3.5, width: innerW, height: 3.0), fraction: fanFrac, fillColor: NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 0.9))
         }
@@ -3811,9 +3896,9 @@ final class CockpitView: NSView {
     // Tiny (~2 KB each) photorealistic AirPods Pro 2 buds & MagSafe Case crops extracted once from Frame 0
     private static var cachedAirPodsHomeIcons: (buds: CGImage?, caseImg: CGImage?)? = nil
 
-    private static func airPodsHomeIcons() -> (buds: CGImage?, caseImg: CGImage?) {
+    private static func airPodsHomeIcons(existingSheet: CGImage? = nil) -> (buds: CGImage?, caseImg: CGImage?) {
         if let hit = cachedAirPodsHomeIcons { return hit }
-        guard let sheet = loadAirPodsSpriteSheet(),
+        guard let sheet = existingSheet ?? loadAirPodsSpriteSheet(),
               let frame0 = sheet.cropping(to: CGRect(x: 0, y: 0, width: airpodsFrameW, height: airpodsFrameH)) else {
             cachedAirPodsHomeIcons = (nil, nil)
             return (nil, nil)
@@ -3905,7 +3990,7 @@ final class CockpitView: NSView {
 
         // Row 1: Mini AirPods Pro 2 buds (drawn via GPU CAKeyframeAnimation sublayer live, or static Frame 0 in snapshots) + Buds %
         if !useGPUBudsLayer && regionNeedsDraw(budsIconZone, dirtyRect: dirtyRect) {
-            if let img = Self.airPodsHomeIcons().buds {
+            if let img = Self.airPodsHomeIcons(existingSheet: airpodsSpriteSheet).buds {
                 let maxW: CGFloat = 12.4
                 let maxH: CGFloat = 8.6
                 let aspect = CGFloat(img.width) / max(1, CGFloat(img.height))
@@ -3932,7 +4017,7 @@ final class CockpitView: NSView {
             let caseIconZone = NSRect(x: rect.minX + padX - 1.0, y: 2.0, width: iconColW + 2.0, height: 12.5)
             let caseTextZone = NSRect(x: rect.minX + padX + iconColW + 1.0, y: 2.0, width: max(1, rect.width - padX - iconColW - 1.0), height: 13.0)
             if !useGPUCaseLayer && regionNeedsDraw(caseIconZone, dirtyRect: dirtyRect) {
-                if let img = Self.airPodsHomeIcons().caseImg {
+                if let img = Self.airPodsHomeIcons(existingSheet: airpodsSpriteSheet).caseImg {
                     let maxW: CGFloat = 10.9
                     let maxH: CGFloat = 8.2
                     let aspect = CGFloat(img.width) / max(1, CGFloat(img.height))
@@ -4037,15 +4122,28 @@ final class CockpitView: NSView {
         }
 
         let centerX = rect.midX
-        let timeStr = Self.timeFormatter.string(from: metrics.timestamp)
-        drawRollingNumeric(ctx: ctx, key: "home.clock", text: timeStr, anchorX: centerX, y: 13.5, alignment: .center, size: 11.5, weight: .semibold, color: .white)
+        let epochSec = Int(metrics.timestamp.timeIntervalSince1970)
+        if epochSec != cachedClockEpochSec {
+            cachedClockEpochSec = epochSec
+            cachedClockTimeStr = Self.timeFormatter.string(from: metrics.timestamp)
+            cachedClockDayStr = Self.dayFormatter.string(from: metrics.timestamp).uppercased()
+        }
+        drawRollingNumeric(ctx: ctx, key: "home.clock", text: cachedClockTimeStr, anchorX: centerX, y: 13.5, alignment: .center, size: 11.5, weight: .semibold, color: .white)
 
         if metrics.keepAwakeActive {
             drawTextCentered("☕ AWAKE", centerX: centerX, y: 3.0, size: 7.5, weight: .bold, color: NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: 1.0))
         } else {
-            let dayStr = Self.dayFormatter.string(from: metrics.timestamp).uppercased()
-            drawTextCentered(dayStr, centerX: centerX, y: 3.0, size: 7.5, weight: .medium, color: NSColor(calibratedWhite: 0.48, alpha: 1.0))
+            drawTextCentered(cachedClockDayStr, centerX: centerX, y: 3.0, size: 7.5, weight: .medium, color: NSColor(calibratedWhite: 0.48, alpha: 1.0))
         }
+    }
+
+    private static func quantizedColorKey(_ color: NSColor) -> UInt32 {
+        let rgb = color.usingColorSpace(.deviceRGB) ?? color
+        let r = UInt32(min(255, max(0, Int(round(rgb.redComponent * 255)))))
+        let g = UInt32(min(255, max(0, Int(round(rgb.greenComponent * 255)))))
+        let b = UInt32(min(255, max(0, Int(round(rgb.blueComponent * 255)))))
+        let a = UInt32(min(255, max(0, Int(round(rgb.alphaComponent * 255)))))
+        return (r << 24) | (g << 16) | (b << 8) | a
     }
 
     private func drawDynamicIslandWaveform(ctx: CGContext, rect: NSRect, masterAlpha: CGFloat = 1.0) {
@@ -4060,19 +4158,24 @@ final class CockpitView: NSView {
         let minH: CGFloat = 4.5
         let maxH: CGFloat = 22.0
 
-        // Match Media Overlay's album-art dynamic accent palette whenever a track's artwork color is active!
+        // Match Media Overlay's album-art dynamic accent palette whenever a track's artwork color is active (cached per accent RGB!)
         let palette: [NSColor]
         if mediaAccentHadArt {
             let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
             let accent = resolvedMediaAccent(at: now)
-            var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.90, baseA: CGFloat = 1.0
-            (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
-            let shifts: [CGFloat] = [-0.075, -0.045, -0.015, 0.015, 0.045, 0.075]
-            palette = shifts.map { shift in
-                var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
-                if h < 0 { h += 1.0 }
-                return NSColor(calibratedHue: h, saturation: min(0.92, max(0.60, baseS + 0.04)), brightness: min(1.0, max(0.84, baseV + 0.04)), alpha: 1.0)
+            let key = Self.quantizedColorKey(accent)
+            if key != cachedWaveformPaletteKey {
+                cachedWaveformPaletteKey = key
+                var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.90, baseA: CGFloat = 1.0
+                (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
+                let shifts: [CGFloat] = [-0.075, -0.045, -0.015, 0.015, 0.045, 0.075]
+                cachedWaveformPalette = shifts.map { shift in
+                    var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
+                    if h < 0 { h += 1.0 }
+                    return NSColor(calibratedHue: h, saturation: min(0.92, max(0.60, baseS + 0.04)), brightness: min(1.0, max(0.84, baseV + 0.04)), alpha: 1.0)
+                }
             }
+            palette = cachedWaveformPalette
         } else {
             palette = Self.waveformPalette
         }
@@ -5298,10 +5401,9 @@ final class CockpitView: NSView {
         // Warm OLED amber gradient across full 1004x30pt width
         let edgeAmber = NSColor(calibratedRed: 0.92, green: 0.46, blue: 0.04, alpha: 0.72 * intensity).cgColor
         let midAmber  = NSColor(calibratedRed: 0.99, green: 0.68, blue: 0.12, alpha: 0.92 * intensity).cgColor
-        let cs = CGColorSpaceCreateDeviceRGB()
 
         ctx.saveGState()
-        if let grad = CGGradient(colorsSpace: cs, colors: [edgeAmber, midAmber, edgeAmber] as CFArray, locations: [0.0, 0.5, 1.0]) {
+        if let grad = CGGradient(colorsSpace: Self.rgbColorSpace, colors: [edgeAmber, midAmber, edgeAmber] as CFArray, locations: [0.0, 0.5, 1.0]) {
             ctx.drawLinearGradient(
                 grad,
                 start: CGPoint(x: bounds.minX, y: bounds.midY),
@@ -5317,7 +5419,7 @@ final class CockpitView: NSView {
 
         // Crisp centered pill label so you immediately know which harness is waiting
         let label = "✦  \(agent.uppercased()) WAITING FOR YOUR TURN"
-        let textW = (label as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .bold)]).width
+        let textW = measureTextWidth(label, size: 10, weight: .bold)
         let pillW: CGFloat = min(bounds.width - 40, max(248, ceil(textW) + 28))
         let pillRect = CGRect(x: bounds.midX - pillW / 2.0, y: 5, width: pillW, height: 20)
         let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
@@ -5383,7 +5485,7 @@ final class CockpitView: NSView {
         let durSuffix = duration.isEmpty ? "" : "  ·  \(duration)"
         let label = "\(icon)  \(cmdLabel) \(statusWord)\(durSuffix)"
 
-        let textW = (label as NSString).size(withAttributes: [.font: Self.cachedFont(size: 10, weight: .bold, mono: false)]).width
+        let textW = measureTextWidth(label, size: 10, weight: .bold)
         let pillW: CGFloat = min(bounds.width - 40, max(220, ceil(textW) + 30))
         let pillRect = CGRect(x: bounds.midX - pillW / 2.0, y: 5, width: pillW, height: 20)
         let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
@@ -5412,8 +5514,8 @@ final class CockpitView: NSView {
         return CGRect(x: floor((bounds.width - cardW) / 2.0), y: 1.0, width: cardW, height: bounds.height - 2.0)
     }
 
-    private func drawAirPodsBatteryToast(ctx: CGContext, name: String, battery: BluetoothBatteryInfo?, elapsed: TimeInterval, duration: TimeInterval) {
-        let fullCardRect = airPodsToastCardRect(name: name, battery: battery)
+    private func drawAirPodsBatteryToast(ctx: CGContext, name: String, battery: BluetoothBatteryInfo?, elapsed: TimeInterval, duration: TimeInterval, dirtyRect: NSRect) {
+        let fullCardRect = airpodsToastCardRectCached.width > 10 ? airpodsToastCardRectCached : airPodsToastCardRect(name: name, battery: battery)
         let inDur: TimeInterval = 0.34
         let outDur: TimeInterval = 0.36
         let clampedElapsed = max(0.0, elapsed)
@@ -5528,60 +5630,63 @@ final class CockpitView: NSView {
             fallback.draw(in: NSRect(x: spriteRect.midX - sz.width / 2, y: spriteRect.midY - sz.height / 2, width: sz.width, height: sz.height))
         }
 
-        // Middle: Device Name + Green Connected Status
+        // Middle: Device Name + Green Connected Status (skipped on steady 60 FPS sprite-only ticks!)
         let textX = spriteRect.maxX + 8.0
-        let displayName = truncateText(name, maxWidth: 160.0, size: 10.2, weight: .semibold)
-        drawText(displayName, at: NSPoint(x: textX, y: 14.5), size: 10.2, weight: .semibold, color: NSColor.white.withAlphaComponent(alpha))
+        let steadySpriteOnly = (morphFrac >= 0.999 && !dirtyRect.intersects(NSRect(x: textX - 2.0, y: 0, width: fullCardRect.maxX - textX + 4.0, height: bounds.height)))
+        if !steadySpriteOnly {
+            let displayName = truncateText(name, maxWidth: 160.0, size: 10.2, weight: .semibold)
+            drawText(displayName, at: NSPoint(x: textX, y: 14.5), size: 10.2, weight: .semibold, color: NSColor.white.withAlphaComponent(alpha))
 
-        let green = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: alpha)
-        ctx.saveGState()
-        ctx.setFillColor(green.cgColor)
-        ctx.fillEllipse(in: CGRect(x: textX, y: 6.2, width: 4.5, height: 4.5))
-        ctx.restoreGState()
-        drawText("CONNECTED", at: NSPoint(x: textX + 7.5, y: 3.8), size: 7.5, weight: .bold, color: NSColor(calibratedWhite: 0.60, alpha: alpha), mono: true)
+            let green = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: alpha)
+            ctx.saveGState()
+            ctx.setFillColor(green.cgColor)
+            ctx.fillEllipse(in: CGRect(x: textX, y: 6.2, width: 4.5, height: 4.5))
+            ctx.restoreGState()
+            drawText("CONNECTED", at: NSPoint(x: textX + 7.5, y: 3.8), size: 7.5, weight: .bold, color: NSColor(calibratedWhite: 0.60, alpha: alpha), mono: true)
 
-        // Right: Sleek Mini Battery Chips (L / R / Case) with live color-coded fill bars
-        var chips: [(label: String, pctStr: String, pctVal: Int)] = []
-        if let b = battery {
-            if let l = b.left { chips.append(("L", l, parsePercentInt(l))) }
-            if let r = b.right { chips.append(("R", r, parsePercentInt(r))) }
-            if let c = b.caseLevel { chips.append(("CASE", c, parsePercentInt(c))) }
-            if chips.isEmpty, let m = b.main { chips.append(("BAT", m, parsePercentInt(m))) }
-        }
+            // Right: Sleek Mini Battery Chips (L / R / Case) with live color-coded fill bars
+            var chips: [(label: String, pctStr: String, pctVal: Int)] = []
+            if let b = battery {
+                if let l = b.left { chips.append(("L", l, parsePercentInt(l))) }
+                if let r = b.right { chips.append(("R", r, parsePercentInt(r))) }
+                if let c = b.caseLevel { chips.append(("CASE", c, parsePercentInt(c))) }
+                if chips.isEmpty, let m = b.main { chips.append(("BAT", m, parsePercentInt(m))) }
+            }
 
-        if !chips.isEmpty {
-            let chipW: CGFloat = 68.0
-            let chipGap: CGFloat = 5.0
-            let totalW = CGFloat(chips.count) * chipW + CGFloat(chips.count - 1) * chipGap
-            var cx = fullCardRect.maxX - 10.0 - totalW
+            if !chips.isEmpty {
+                let chipW: CGFloat = 68.0
+                let chipGap: CGFloat = 5.0
+                let totalW = CGFloat(chips.count) * chipW + CGFloat(chips.count - 1) * chipGap
+                var cx = fullCardRect.maxX - 10.0 - totalW
 
-            for chip in chips {
-                let cr = CGRect(x: cx, y: 4.0, width: chipW, height: 22.0)
-                let cp = CGPath(roundedRect: cr, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
-                let fillCol: NSColor
-                if chip.pctVal < 18 {
-                    fillCol = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: alpha)
-                } else if chip.pctVal < 36 {
-                    fillCol = NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: alpha)
-                } else {
-                    fillCol = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: alpha)
+                for chip in chips {
+                    let cr = CGRect(x: cx, y: 4.0, width: chipW, height: 22.0)
+                    let cp = CGPath(roundedRect: cr, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+                    let fillCol: NSColor
+                    if chip.pctVal < 18 {
+                        fillCol = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: alpha)
+                    } else if chip.pctVal < 36 {
+                        fillCol = NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: alpha)
+                    } else {
+                        fillCol = NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: alpha)
+                    }
+
+                    ctx.saveGState()
+                    ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: alpha).cgColor)
+                    ctx.addPath(cp)
+                    ctx.fillPath()
+                    ctx.restoreGState()
+
+                    // Top row: Tag + Percentage
+                    drawText(chip.label, at: NSPoint(x: cr.minX + 5.0, y: cr.minY + 10.5), size: 7.4, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: alpha), mono: true)
+                    drawTextRight(chip.pctStr, rightX: cr.maxX - 5.0, y: cr.minY + 10.0, size: 8.4, weight: .bold, color: NSColor.white.withAlphaComponent(alpha), mono: true)
+
+                    // Bottom micro battery progress bar
+                    let barR = CGRect(x: cr.minX + 5.0, y: cr.minY + 4.0, width: cr.width - 10.0, height: 3.6)
+                    drawRoundedBar(ctx: ctx, rect: barR, fraction: CGFloat(chip.pctVal) / 100.0, fillColor: fillCol)
+
+                    cx += chipW + chipGap
                 }
-
-                ctx.saveGState()
-                ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: alpha).cgColor)
-                ctx.addPath(cp)
-                ctx.fillPath()
-                ctx.restoreGState()
-
-                // Top row: Tag + Percentage
-                drawText(chip.label, at: NSPoint(x: cr.minX + 5.0, y: cr.minY + 10.5), size: 7.4, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: alpha), mono: true)
-                drawTextRight(chip.pctStr, rightX: cr.maxX - 5.0, y: cr.minY + 10.0, size: 8.4, weight: .bold, color: NSColor.white.withAlphaComponent(alpha), mono: true)
-
-                // Bottom micro battery progress bar
-                let barR = CGRect(x: cr.minX + 5.0, y: cr.minY + 4.0, width: cr.width - 10.0, height: 3.6)
-                drawRoundedBar(ctx: ctx, rect: barR, fraction: CGFloat(chip.pctVal) / 100.0, fillColor: fillCol)
-
-                cx += chipW + chipGap
             }
         }
         ctx.restoreGState()
@@ -5678,7 +5783,7 @@ final class CockpitView: NSView {
         let cyan = NSColor(calibratedRed: 0.24, green: 0.80, blue: 0.99, alpha: 1.0)
 
         // Play/Pause Button (tinted with dynamic album-art accent)
-        if dirtyRect.intersects(r.playPause) {
+        if regionNeedsDraw(r.playPause, dirtyRect: dirtyRect) {
             drawMediaButton(
                 ctx: ctx,
                 rect: r.playPause,
@@ -5690,7 +5795,7 @@ final class CockpitView: NSView {
 
         // Track Metadata: [26x26 Album Cover]  [Marquee Title / Artist]  [24x24 Playing App Logo]
         // Supports Spotify-iOS horizontal swipe left/right for Next / Previous track!
-        if dirtyRect.intersects(r.meta) {
+        if regionNeedsDraw(r.meta, dirtyRect: dirtyRect) {
             let textRect = mediaTextClipRect(metaRect: r.meta)
             let dragX = metaSwipeOffsetX
             let dragAlpha: CGFloat = max(0.35, 1.0 - abs(dragX) / 72.0)
@@ -5762,13 +5867,13 @@ final class CockpitView: NSView {
         }
 
         // Live Time-Synced Lyrics Pill (360pt interactive: swipe = prev/next line, hold + slide = sync nudge)
-        if r.lyrics.width > 0, dirtyRect.intersects(r.lyrics), let lyrics = currentLyrics {
+        if r.lyrics.width > 0, regionNeedsDraw(r.lyrics, dirtyRect: dirtyRect), let lyrics = currentLyrics {
             let curElapsed = currentLyricElapsed()
             drawMediaLyricsPill(ctx: ctx, rect: r.lyrics, lyrics: lyrics, elapsed: curElapsed, nowTime: nowTime, accent: accent)
         }
 
         // Interactive Media Scrubber (skip during 60 FPS lyrics-only frames!)
-        if dirtyRect.intersects(r.scrubberHit) {
+        if regionNeedsDraw(r.scrubberHit, dirtyRect: dirtyRect) {
             if mediaState.canSeek && mediaState.duration > 0 {
                 let curElapsed = isScrubbingMedia
                     ? Double(scrubPreviewFraction) * mediaState.duration
@@ -5843,7 +5948,7 @@ final class CockpitView: NSView {
         }
 
         // Close Button
-        if dirtyRect.intersects(r.close) {
+        if regionNeedsDraw(r.close, dirtyRect: dirtyRect) {
             drawMediaButton(ctx: ctx, rect: r.close, symbol: "xmark", pressed: mediaPressedButton == .close, accent: nil)
         }
     }
@@ -5873,21 +5978,25 @@ final class CockpitView: NSView {
         let startX = trackBounds.minX + floor((trackBounds.width - usedW) / 2.0)
         let thumbX = startX + usedW * fraction
 
-        // Extract base HSB from album-art accent and pre-compute 6 harmonized Ultrathink-style iridescent stops
-        var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.90, baseA: CGFloat = 1.0
-        (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
-
-        let hueShifts: [CGFloat] = [-0.095, -0.045, 0.0, 0.045, 0.095]
-        let litPalette: [(r: CGFloat, g: CGFloat, b: CGFloat)] = hueShifts.map { shift in
-            var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
-            if h < 0 { h += 1.0 }
-            let col = NSColor(calibratedHue: h, saturation: min(0.94, max(0.62, baseS + 0.06)), brightness: min(1.0, max(0.84, baseV + 0.06)), alpha: 1.0)
-            let rgb = col.usingColorSpace(.deviceRGB) ?? col
-            return (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+        // Cached 5-stop Ultrathink iridescent RGB palette keyed by quantized accent RGB (0 color-space conversions per frame!)
+        let accentKey = Self.quantizedColorKey(accent)
+        if accentKey != cachedMatrixPaletteKey || cachedMatrixLitPalette.isEmpty {
+            cachedMatrixPaletteKey = accentKey
+            var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.90, baseA: CGFloat = 1.0
+            (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
+            let hueShifts: [CGFloat] = [-0.095, -0.045, 0.0, 0.045, 0.095]
+            cachedMatrixLitPalette = hueShifts.map { shift in
+                var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
+                if h < 0 { h += 1.0 }
+                let col = NSColor(calibratedHue: h, saturation: min(0.94, max(0.62, baseS + 0.06)), brightness: min(1.0, max(0.84, baseV + 0.06)), alpha: 1.0)
+                let rgb = col.usingColorSpace(.deviceRGB) ?? col
+                return (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+            }
+            let sparkCol = (NSColor(calibratedHue: baseH, saturation: 0.22, brightness: 1.0, alpha: 1.0).usingColorSpace(.deviceRGB) ?? .white)
+            cachedMatrixSparkRGB = (sparkCol.redComponent, sparkCol.greenComponent, sparkCol.blueComponent)
         }
-        // White-hot sparkle crest color (keeps subtle album tint)
-        let sparkCol = (NSColor(calibratedHue: baseH, saturation: 0.22, brightness: 1.0, alpha: 1.0).usingColorSpace(.deviceRGB) ?? .white)
-        let sparkRGB = (sparkCol.redComponent, sparkCol.greenComponent, sparkCol.blueComponent)
+        let litPalette = cachedMatrixLitPalette
+        let sparkRGB = cachedMatrixSparkRGB
 
         let t = isPlaying ? nowTime : (mediaOverlayStartTime + 0.8)
 
@@ -5903,7 +6012,8 @@ final class CockpitView: NSView {
             ctx.restoreGState()
         }
 
-        // Draw crisp 4-row micro-LED lattice cells
+        // Draw crisp micro-LED lattice cells (batching identical dormant standby cells into one ctx.fill(rects) call!)
+        matrixDormantRectsScratch.removeAll(keepingCapacity: true)
         ctx.saveGState()
         for col in 0..<cols {
             let cx = startX + CGFloat(col) * pitchX
@@ -5947,13 +6057,17 @@ final class CockpitView: NSView {
                         let p = litPalette[2]
                         let ga = CGFloat(0.14 + (ghost - 0.72) * 0.40)
                         ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: ga)
+                        ctx.fill(cellRect)
                     } else {
-                        let baseGray: CGFloat = isScrubbing ? 0.18 : 0.13
-                        ctx.setFillColor(red: baseGray, green: baseGray, blue: baseGray, alpha: 1.0)
+                        matrixDormantRectsScratch.append(cellRect)
                     }
-                    ctx.fill(cellRect)
                 }
             }
+        }
+        if !matrixDormantRectsScratch.isEmpty {
+            let baseGray: CGFloat = isScrubbing ? 0.18 : 0.13
+            ctx.setFillColor(red: baseGray, green: baseGray, blue: baseGray, alpha: 1.0)
+            ctx.fill(matrixDormantRectsScratch)
         }
         ctx.restoreGState()
 
@@ -6228,6 +6342,13 @@ final class CockpitView: NSView {
                     }
                 }
 
+                // Pre-shape CTLine ONCE per word with foreground-color-from-context so 60 FPS word karaoke skips NSCoreTypesetter!
+                let lineAttrs: [NSAttributedString.Key: Any] = [
+                    .font: font,
+                    NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+                ]
+                let ctLine = CTLineCreateWithAttributedString(NSAttributedString(string: groupText, attributes: lineAttrs))
+
                 built.append(CachedLyricWordGroup(
                     syllables: syls,
                     text: groupText,
@@ -6235,7 +6356,8 @@ final class CockpitView: NSView {
                     endTime: syls.last!.endTime,
                     x: cursorX,
                     width: groupW,
-                    syllableOffsets: offsets
+                    syllableOffsets: offsets,
+                    ctLine: ctLine
                 ))
                 cursorX += groupW + (syls.last!.trailingSpace ? spaceW : 0)
                 i += 1
@@ -6301,21 +6423,20 @@ final class CockpitView: NSView {
             scrollX = lyricCameraScrollX
         }
 
-        let dimColor = NSColor(calibratedWhite: 1.0, alpha: 0.34 * lineAlpha)
-        let sungColor = isScrubbingMedia
+        let dimCG = NSColor(calibratedWhite: 1.0, alpha: 0.34 * lineAlpha).cgColor
+        let sungCG = (isScrubbingMedia
             ? NSColor(calibratedRed: 0.72, green: 0.98, blue: 0.85, alpha: 0.95 * lineAlpha)
-            : NSColor(calibratedWhite: 0.96, alpha: 0.92 * lineAlpha)
-        let activeLitColor = isScrubbingMedia
+            : NSColor(calibratedWhite: 0.96, alpha: 0.92 * lineAlpha)).cgColor
+        let activeLitCG = (isScrubbingMedia
             ? NSColor(calibratedRed: 0.82, green: 1.0, blue: 0.90, alpha: lineAlpha)
-            : NSColor(calibratedWhite: 1.0, alpha: lineAlpha)
+            : NSColor(calibratedWhite: 1.0, alpha: lineAlpha)).cgColor
         let glowBase = isScrubbingMedia
             ? accent
             : (accent.blended(withFraction: 0.55, of: .white) ?? .white)
         let glowColor = glowBase.withAlphaComponent(0.42 * lineAlpha).cgColor
 
-        let dimAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: dimColor]
-        let sungAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: sungColor]
-        let litAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: activeLitColor]
+        let ctFont = font as CTFont
+        let baselineOffset = CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont) * 0.5
         let sweepGradient = Self.wordSweepGradient
 
         ctx.saveGState()
@@ -6325,6 +6446,7 @@ final class CockpitView: NSView {
         ctx.setShouldSubpixelPositionFonts(true)
         ctx.setAllowsFontSubpixelQuantization(false)
         ctx.setShouldSubpixelQuantizeFonts(false)
+        ctx.textMatrix = .identity
 
         let maxLift: CGFloat = 1.45
         let settleDuration: Double = 0.28
@@ -6336,8 +6458,10 @@ final class CockpitView: NSView {
             }
 
             if t < g.startTime {
-                // Upcoming word: crisp translucent white waiting to be sung
-                (g.text as NSString).draw(at: NSPoint(x: drawX, y: y), withAttributes: dimAttrs)
+                // Upcoming word: crisp translucent white waiting to be sung (pre-shaped CTLine -> 0 typesetter!)
+                ctx.setFillColor(dimCG)
+                ctx.textPosition = CGPoint(x: drawX, y: y + baselineOffset)
+                CTLineDraw(g.ctLine, ctx)
             } else if t >= g.endTime {
                 // Completed word: smoothly glides from +1.45pt lift back down to baseline
                 let sinceEnd = t - g.endTime
@@ -6349,7 +6473,9 @@ final class CockpitView: NSView {
                 } else {
                     lift = 0
                 }
-                (g.text as NSString).draw(at: NSPoint(x: drawX, y: y + lift), withAttributes: sungAttrs)
+                ctx.setFillColor(sungCG)
+                ctx.textPosition = CGPoint(x: drawX, y: y + lift + baselineOffset)
+                CTLineDraw(g.ctLine, ctx)
             } else {
                 // Actively being sung word: smooth sub-pixel float + Apple liquid-light feathered sweep!
                 let wordDur = max(0.08, g.endTime - g.startTime)
@@ -6373,9 +6499,11 @@ final class CockpitView: NSView {
                     }
                 }
 
-                let drawPt = NSPoint(x: drawX, y: y + lift)
+                let baselinePt = CGPoint(x: drawX, y: y + lift + baselineOffset)
                 // Base dim pass for the unsung remainder of the word
-                (g.text as NSString).draw(at: drawPt, withAttributes: dimAttrs)
+                ctx.setFillColor(dimCG)
+                ctx.textPosition = baselinePt
+                CTLineDraw(g.ctLine, ctx)
 
                 // Soft feathered liquid-light sweep pass (zero hard clipping edge!)
                 let feather: CGFloat = min(11.0, max(5.0, g.width * 0.28))
@@ -6388,7 +6516,10 @@ final class CockpitView: NSView {
                 ctx.saveGState()
                 ctx.beginTransparencyLayer(in: wordLayerRect, auxiliaryInfo: nil)
                 ctx.setShadow(offset: .zero, blur: 3.4, color: glowColor)
-                (g.text as NSString).draw(at: drawPt, withAttributes: litAttrs)
+                ctx.setFillColor(activeLitCG)
+                ctx.textMatrix = .identity
+                ctx.textPosition = baselinePt
+                CTLineDraw(g.ctLine, ctx)
                 ctx.setShadow(offset: .zero, blur: 0, color: nil)
 
                 if let grad = sweepGradient {
@@ -6461,8 +6592,15 @@ final class CockpitView: NSView {
     }
 
     private func measureTextWidth(_ text: String, size: CGFloat, weight: NSFont.Weight) -> CGFloat {
+        let key = "\(text)|\(size)|\(weight.rawValue)"
+        if let hit = textWidthCache[key] { return hit }
         let font = Self.cachedFont(size: size, weight: weight, mono: false)
-        return (text as NSString).size(withAttributes: [.font: font]).width
+        let w = (text as NSString).size(withAttributes: [.font: font]).width
+        if textWidthCache.count >= 128 {
+            textWidthCache.removeAll(keepingCapacity: true)
+        }
+        textWidthCache[key] = w
+        return w
     }
 
     /// Spotify / iOS-style marquee text: displays stationary for `pauseDuration`, then smoothly scrolls
@@ -6483,7 +6621,7 @@ final class CockpitView: NSView {
     ) {
         let font = Self.cachedFont(size: size, weight: weight, mono: false)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-        let textW = (text as NSString).size(withAttributes: attrs).width
+        let textW = measureTextWidth(text, size: size, weight: weight)
 
         ctx.saveGState()
         ctx.clip(to: clipRect)
@@ -6677,7 +6815,7 @@ final class CockpitView: NSView {
     }
 
     private func cachedTintedSymbol(_ name: String, pointSize: CGFloat, color: NSColor) -> NSImage? {
-        let key = "\(name)|\(pointSize)|\(color.description)"
+        let key = "\(name)|\(pointSize)|\(Self.quantizedColorKey(color))"
         if let hit = tintedSymbolCache[key] {
             return hit
         }
@@ -6685,6 +6823,13 @@ final class CockpitView: NSView {
         let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
         let styled = sym.withSymbolConfiguration(cfg) ?? sym
         let tinted = tintImage(styled, with: color)
+        if tintedSymbolCache[key] == nil {
+            tintedSymbolCacheOrder.append(key)
+            if tintedSymbolCacheOrder.count > 64 {
+                let evicted = tintedSymbolCacheOrder.removeFirst()
+                tintedSymbolCache.removeValue(forKey: evicted)
+            }
+        }
         tintedSymbolCache[key] = tinted
         return tinted
     }

@@ -91,9 +91,30 @@ enum AgentMascotRenderer {
         let c2 = NSColor(calibratedRed: 0.30, green: 0.44, blue: 1.00, alpha: 1.0).cgColor
         return CGGradient(colorsSpace: rgbSpace, colors: [c1, c2] as CFArray, locations: [0.0, 1.0])
     }()
-    private static let badgeLabelFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-    private static let codexLabelFont = NSFont.systemFont(ofSize: 9.0, weight: .semibold)
     private static var staticBadgeCache: [String: CGImage] = [:]
+
+    // Pre-allocated static Clawd CGColors & CGPaths (zero per-frame allocs at 15 FPS!)
+    private static let clawdBodyMain = NSColor(calibratedRed: 0.89, green: 0.48, blue: 0.35, alpha: 1.0).cgColor
+    private static let clawdBodyLight = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.49, alpha: 1.0).cgColor
+    private static let clawdBodyDark = NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.23, alpha: 1.0).cgColor
+    private static let clawdEyeColor = NSColor(calibratedRed: 0.10, green: 0.08, blue: 0.08, alpha: 1.0).cgColor
+    private static let clawdEyeGlint = NSColor.white.withAlphaComponent(0.9).cgColor
+    private static let clawdHeadphoneColor = NSColor(calibratedRed: 0.30, green: 0.86, blue: 1.0, alpha: 1.0).cgColor
+    private static let clawdTorsoPath = CGPath(roundedRect: CGRect(x: -7.2, y: -4.2, width: 14.4, height: 9.8), cornerWidth: 2.2, cornerHeight: 2.2, transform: nil)
+    private static let clawdBevelPath = CGPath(roundedRect: CGRect(x: -5.6, y: 3.6, width: 11.2, height: 1.5), cornerWidth: 0.75, cornerHeight: 0.75, transform: nil)
+    private static let clawdHeadphoneLeftCup = CGPath(roundedRect: CGRect(x: -9.4, y: -1.4, width: 2.2, height: 4.8), cornerWidth: 1.0, cornerHeight: 1.0, transform: nil)
+    private static let clawdHeadphoneRightCup = CGPath(roundedRect: CGRect(x: 7.2, y: -1.4, width: 2.2, height: 4.8), cornerWidth: 1.0, cornerHeight: 1.0, transform: nil)
+    private static let unitSparklePath: CGPath = {
+        let p = CGMutablePath()
+        for i in 0..<8 {
+            let r: CGFloat = (i % 2 == 0) ? 1.0 : 0.32
+            let a = CGFloat(i) * (.pi / 4.0)
+            let pt = CGPoint(x: cos(a) * r, y: sin(a) * r)
+            if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+        }
+        p.closeSubpath()
+        return p
+    }()
 
     /// Renders static AGY / Codex badge once into a 2x Retina CGImage so repeated frames are a single GPU blit.
     private static func cachedStaticBadge(key: String, size: CGSize, render: (CGContext, CGRect) -> Void) -> CGImage? {
@@ -114,10 +135,7 @@ enum AgentMascotRenderer {
         ) else { return nil }
 
         offCtx.scaleBy(x: scale, y: scale)
-        let prevGfx = NSGraphicsContext.current
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: offCtx, flipped: false)
         render(offCtx, CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
-        NSGraphicsContext.current = prevGfx
 
         guard let img = offCtx.makeImage() else { return nil }
         if staticBadgeCache.count >= 8 { staticBadgeCache.removeAll(keepingCapacity: true) }
@@ -370,14 +388,10 @@ enum AgentMascotRenderer {
         ctx.saveGState()
         ctx.scaleBy(x: scaleX, y: scaleY)
 
-        let bodyMain = NSColor(calibratedRed: 0.89, green: 0.48, blue: 0.35, alpha: 1.0)  // Anthropic terracotta
-        let bodyLight = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.49, alpha: 1.0) // Top highlight
-        let bodyDark = NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.23, alpha: 1.0)  // Stubby legs
-
         // 4 little pixel legs with alternating waddle
         let legShiftA = sin(legPhase) * 1.4
         let legShiftB = -legShiftA
-        ctx.setFillColor(bodyDark.cgColor)
+        ctx.setFillColor(Self.clawdBodyDark)
         let legXs: [(CGFloat, CGFloat)] = [(-5.4, legShiftA), (-2.4, legShiftB), (0.8, legShiftA), (3.8, legShiftB)]
         for (lx, ly) in legXs {
             let lr = CGRect(x: lx, y: -7.2 + max(0, ly), width: 1.8, height: 3.4 - max(0, ly * 0.5))
@@ -387,28 +401,26 @@ enum AgentMascotRenderer {
 
         // Cute side arm-nubs (characteristic blocky Clawd silhouette!)
         let armY = -0.8 + armLift * 2.6
-        ctx.setFillColor(bodyMain.cgColor)
+        ctx.setFillColor(Self.clawdBodyMain)
         ctx.addPath(CGPath(roundedRect: CGRect(x: -9.4, y: armY, width: 2.6, height: 3.0), cornerWidth: 0.9, cornerHeight: 0.9, transform: nil))
         ctx.fillPath()
         ctx.addPath(CGPath(roundedRect: CGRect(x: 6.8, y: armY + (armLift > 0.3 ? sin(armLift * 6) * 1.0 : 0), width: 2.6, height: 3.0), cornerWidth: 0.9, cornerHeight: 0.9, transform: nil))
         ctx.fillPath()
 
-        // Main chunky rounded-pixel torso/head
-        let torso = CGRect(x: -7.2, y: -4.2, width: 14.4, height: 9.8)
-        ctx.setFillColor(bodyMain.cgColor)
-        ctx.addPath(CGPath(roundedRect: torso, cornerWidth: 2.2, cornerHeight: 2.2, transform: nil))
+        // Main chunky rounded-pixel torso/head (cached CGPath!)
+        ctx.setFillColor(Self.clawdBodyMain)
+        ctx.addPath(Self.clawdTorsoPath)
         ctx.fillPath()
 
-        // Warm top bevel highlight
-        ctx.setFillColor(bodyLight.cgColor)
-        ctx.addPath(CGPath(roundedRect: CGRect(x: -5.6, y: 3.6, width: 11.2, height: 1.5), cornerWidth: 0.75, cornerHeight: 0.75, transform: nil))
+        // Warm top bevel highlight (cached CGPath!)
+        ctx.setFillColor(Self.clawdBodyLight)
+        ctx.addPath(Self.clawdBevelPath)
         ctx.fillPath()
 
         // Expressive dark pixel eyes
         let eyeOffset = lookDir * 1.1
-        let eyeColor = NSColor(calibratedRed: 0.10, green: 0.08, blue: 0.08, alpha: 1.0).cgColor
-        ctx.setFillColor(eyeColor)
-        ctx.setStrokeColor(eyeColor)
+        ctx.setFillColor(Self.clawdEyeColor)
+        ctx.setStrokeColor(Self.clawdEyeColor)
         ctx.setLineWidth(1.3)
         ctx.setLineCap(.round)
 
@@ -426,14 +438,14 @@ enum AgentMascotRenderer {
         case .wide:
             ctx.fillEllipse(in: CGRect(x: -4.1 + eyeOffset, y: -0.4, width: 2.5, height: 3.1))
             ctx.fillEllipse(in: CGRect(x: 1.6 + eyeOffset, y: -0.4, width: 2.5, height: 3.1))
-            ctx.setFillColor(NSColor.white.withAlphaComponent(0.9).cgColor)
+            ctx.setFillColor(Self.clawdEyeGlint)
             ctx.fillEllipse(in: CGRect(x: -3.5 + eyeOffset, y: 1.3, width: 0.9, height: 0.9))
             ctx.fillEllipse(in: CGRect(x: 2.2 + eyeOffset, y: 1.3, width: 0.9, height: 0.9))
         case .focused:
             ctx.fill(CGRect(x: -4.0 + eyeOffset, y: -0.2, width: 2.2, height: 2.4))
             ctx.fill(CGRect(x: 1.8 + eyeOffset, y: -0.2, width: 2.2, height: 2.4))
             // Tiny focused brow slant
-            ctx.setFillColor(bodyDark.cgColor)
+            ctx.setFillColor(Self.clawdBodyDark)
             ctx.fill(CGRect(x: -4.4 + eyeOffset, y: 2.2, width: 2.8, height: 0.8))
             ctx.fill(CGRect(x: 1.6 + eyeOffset, y: 2.2, width: 2.8, height: 0.8))
         default:
@@ -445,15 +457,14 @@ enum AgentMascotRenderer {
 
         // Optional cute cyan headphones when grooving!
         if headphones {
-            let hpCol = NSColor(calibratedRed: 0.30, green: 0.86, blue: 1.0, alpha: 1.0).cgColor
-            ctx.setStrokeColor(hpCol)
+            ctx.setStrokeColor(Self.clawdHeadphoneColor)
             ctx.setLineWidth(1.4)
             ctx.addArc(center: CGPoint(x: 0, y: 1.5), radius: 8.2, startAngle: 0.12, endAngle: .pi - 0.12, clockwise: false)
             ctx.strokePath()
-            ctx.setFillColor(hpCol)
-            ctx.addPath(CGPath(roundedRect: CGRect(x: -9.4, y: -1.4, width: 2.2, height: 4.8), cornerWidth: 1.0, cornerHeight: 1.0, transform: nil))
+            ctx.setFillColor(Self.clawdHeadphoneColor)
+            ctx.addPath(Self.clawdHeadphoneLeftCup)
             ctx.fillPath()
-            ctx.addPath(CGPath(roundedRect: CGRect(x: 7.2, y: -1.4, width: 2.2, height: 4.8), cornerWidth: 1.0, cornerHeight: 1.0, transform: nil))
+            ctx.addPath(Self.clawdHeadphoneRightCup)
             ctx.fillPath()
         }
 
@@ -535,17 +546,9 @@ enum AgentMascotRenderer {
         ctx.saveGState()
         ctx.translateBy(x: center.x, y: center.y)
         ctx.rotate(by: rot)
-        let p = CGMutablePath()
-        let inner = radius * 0.32
-        for i in 0..<8 {
-            let r = (i % 2 == 0) ? radius : inner
-            let a = CGFloat(i) * (.pi / 4.0)
-            let pt = CGPoint(x: cos(a) * r, y: sin(a) * r)
-            if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
-        }
-        p.closeSubpath()
+        ctx.scaleBy(x: radius, y: radius)
         ctx.setFillColor(color.cgColor)
-        ctx.addPath(p)
+        ctx.addPath(Self.unitSparklePath)
         ctx.fillPath()
         ctx.restoreGState()
     }

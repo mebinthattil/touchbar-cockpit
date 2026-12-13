@@ -20,9 +20,13 @@ struct SyncedLyrics {
     let lines: [LyricLine]
     let instrumental: Bool
     let isWordSynced: Bool
+    let hasUsableLines: Bool
 
-    var hasUsableLines: Bool {
-        !instrumental && lines.contains(where: { !$0.text.isEmpty })
+    init(lines: [LyricLine], instrumental: Bool, isWordSynced: Bool) {
+        self.lines = lines
+        self.instrumental = instrumental
+        self.isWordSynced = isWordSynced
+        self.hasUsableLines = !instrumental && lines.contains(where: { !$0.text.isEmpty })
     }
 
     /// Binary-searches the active lyric line for a given playback position.
@@ -249,7 +253,7 @@ final class LyricsProvider {
         session.dataTask(with: url) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard error == nil, status == 200, let data = data,
-                  let payload = try? JSONDecoder().decode(BetterLyricsResponse.self, from: data),
+                  let payload = try? Self.jsonDecoder.decode(BetterLyricsResponse.self, from: data),
                   let rawTTML = payload.ttml ?? payload.lyrics,
                   !rawTTML.isEmpty else {
                 completion(nil)
@@ -296,7 +300,7 @@ final class LyricsProvider {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
 
             if error == nil, status == 200, let data = data,
-               let rec = try? JSONDecoder().decode(LRCLibRecord.self, from: data) {
+               let rec = try? Self.jsonDecoder.decode(LRCLibRecord.self, from: data) {
                 if rec.instrumental == true {
                     completion(nil)
                     return
@@ -338,7 +342,7 @@ final class LyricsProvider {
         session.dataTask(with: url) { data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard error == nil, status == 200, let data = data,
-                  let records = try? JSONDecoder().decode([LRCLibRecord].self, from: data),
+                  let records = try? Self.jsonDecoder.decode([LRCLibRecord].self, from: data),
                   !records.isEmpty else {
                 completion(nil)
                 return
@@ -414,21 +418,30 @@ final class LyricsProvider {
         }
     }
 
+    // Pre-compiled regexes & shared JSONDecoder (eliminates ~60 ICU regex compilations per LRCLIB search!)
+    private static let jsonDecoder = JSONDecoder()
+    private static let dashRegexes: [NSRegularExpression] = [
+        #"\s+-\s+.*(remaster|radio edit|single version|album version|explicit|clean|bonus track|deluxe|anniversary|live|mono|stereo|feat\.|ft\.|with ).*$"#,
+        #"\s+-\s+\d{4}\s+.*$"#
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    private static let bracketRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\s*[\(\[](feat\.|ft\.|with |remaster|deluxe|bonus|radio edit|single version|explicit|clean|official|live|from )[^\)\]]*[\)\]]"#,
+        options: [.caseInsensitive]
+    )
+    private static let whitespaceRegex: NSRegularExpression? = try? NSRegularExpression(pattern: #"\s+"#, options: [])
+    private static let lrcTagRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]"#,
+        options: []
+    )
+
     // MARK: - Title / Artist Normalization
     private static func cleanTrackTitle(_ title: String) -> String {
         var s = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let dashPatterns = [
-            #"\s+-\s+.*(remaster|radio edit|single version|album version|explicit|clean|bonus track|deluxe|anniversary|live|mono|stereo|feat\.|ft\.|with ).*$"#,
-            #"\s+-\s+\d{4}\s+.*$"#
-        ]
-        for pattern in dashPatterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-                let range = NSRange(s.startIndex..<s.endIndex, in: s)
-                s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "")
-            }
+        for regex in dashRegexes {
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "")
         }
-        let bracketPattern = #"\s*[\(\[](feat\.|ft\.|with |remaster|deluxe|bonus|radio edit|single version|explicit|clean|official|live|from )[^\)\]]*[\)\]]"#
-        if let regex = try? NSRegularExpression(pattern: bracketPattern, options: [.caseInsensitive]) {
+        if let regex = bracketRegex {
             let range = NSRange(s.startIndex..<s.endIndex, in: s)
             s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "")
         }
@@ -627,9 +640,14 @@ final class LyricsProvider {
                     let lineEnd = pEnd ?? pWords.last?.endTime
                     lines.append(LyricLine(time: lineStart, endTime: lineEnd, text: fullText, words: pWords))
                 } else {
-                    let trimmed = pDirectText
-                        .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let collapsed: String
+                    if let regex = LyricsProvider.whitespaceRegex {
+                        let range = NSRange(pDirectText.startIndex..<pDirectText.endIndex, in: pDirectText)
+                        collapsed = regex.stringByReplacingMatches(in: pDirectText, options: [], range: range, withTemplate: " ")
+                    } else {
+                        collapsed = pDirectText
+                    }
+                    let trimmed = collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
                         lines.append(LyricLine(time: pBegin, endTime: pEnd, text: trimmed, words: []))
                     }
@@ -672,10 +690,7 @@ final class LyricsProvider {
     /// Parses standard LRC synced lyrics supporting `[mm:ss.xx]`, `[mm:ss.xxx]`, `[mm:ss]`,
     /// multi-timestamp lines (`[00:12.00][01:02.00] Chorus`), and `[offset:+/-ms]`.
     static func parseLRC(_ raw: String) -> [LyricLine] {
-        guard let tagRegex = try? NSRegularExpression(
-            pattern: #"\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]"#,
-            options: []
-        ) else {
+        guard let tagRegex = lrcTagRegex else {
             return []
         }
 

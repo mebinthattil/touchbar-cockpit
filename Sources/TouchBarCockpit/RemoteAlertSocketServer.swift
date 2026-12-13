@@ -44,9 +44,11 @@ final class RemoteAlertSocketServer {
 
     func stop() {
         queue.sync {
-            acceptSource?.cancel()
-            acceptSource = nil
-            if serverFd >= 0 {
+            if let src = acceptSource {
+                acceptSource = nil
+                // Let the cancel handler close serverFd once GCD finishes unregistering kqueue (prevents fd close race)
+                src.cancel()
+            } else if serverFd >= 0 {
                 close(serverFd)
                 serverFd = -1
             }

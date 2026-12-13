@@ -117,6 +117,10 @@ final class AudioController {
     private var lastKnownDefaultID: AudioDeviceID = 0
     private var lastKnownBTDeviceIDs: Set<AudioDeviceID> = []
     private var lastToastTime: CFAbsoluteTime = 0
+    private var lastBTBatteryFetchTime: CFAbsoluteTime = 0
+    private var lastBTBatteryCache: BluetoothBatteryInfo? = nil
+    private var lastKnownAirPodsDeviceID: AudioDeviceID? = nil
+    private var isPollingSuspended: Bool = false
     private var airpodsRefreshTimer: DispatchSourceTimer?
     private var observedAirPodsDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var observedAirPodsModeListener: AudioObjectPropertyListenerBlock?
@@ -164,33 +168,71 @@ final class AudioController {
 
         // Populate connected AirPods immediately on launch (if already paired & active)
         btQueue.async { [weak self] in
-            self?.refreshConnectedAirPodsSync()
+            self?.refreshConnectedAirPodsSync(force: true)
         }
     }
 
-    private func refreshConnectedAirPodsSync() {
+    /// Suspends the 90s Bluetooth battery timer during display sleep or Cockpit pause (0 sleep wakeups!).
+    func setPollingSuspended(_ suspended: Bool) {
+        btQueue.async { [weak self] in
+            guard let self = self, self.isPollingSuspended != suspended else { return }
+            self.isPollingSuspended = suspended
+            if suspended {
+                self.stopAirPodsRefreshTimer()
+            } else {
+                let outputs = self.listOutputDevices()
+                if let airpods = outputs.first(where: { $0.isAirPods }) {
+                    self.lastKnownAirPodsDeviceID = airpods.id
+                    self.ensureAirPodsRefreshTimer()
+                    if (CFAbsoluteTimeGetCurrent() - self.lastBTBatteryFetchTime) >= 30.0 {
+                        self.refreshConnectedAirPodsSync(force: true)
+                    }
+                } else {
+                    self.lastKnownAirPodsDeviceID = nil
+                    self.stopAirPodsRefreshTimer()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onAirPodsStatusChanged?(nil, nil)
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshConnectedAirPodsSync(force: Bool = false) {
+        guard !isPollingSuspended else { return }
         let outputs = listOutputDevices()
         if let airpods = outputs.first(where: { $0.isAirPods }) {
-            let bat = fetchBluetoothBatterySync(matching: airpods.name)
+            let presenceChanged = (lastKnownAirPodsDeviceID != airpods.id)
+            lastKnownAirPodsDeviceID = airpods.id
+            if !force && !presenceChanged {
+                ensureAirPodsRefreshTimer()
+                return
+            }
+            let bat = fetchBluetoothBatterySync(matching: airpods.name, force: force)
             ensureAirPodsRefreshTimer()
             DispatchQueue.main.async { [weak self] in
                 self?.onAirPodsStatusChanged?(bat?.deviceName ?? airpods.name, bat)
             }
         } else {
+            let wasConnected = (lastKnownAirPodsDeviceID != nil)
+            lastKnownAirPodsDeviceID = nil
+            lastBTBatteryCache = nil
             stopAirPodsRefreshTimer()
-            DispatchQueue.main.async { [weak self] in
-                self?.onAirPodsStatusChanged?(nil, nil)
+            if wasConnected || force {
+                DispatchQueue.main.async { [weak self] in
+                    self?.onAirPodsStatusChanged?(nil, nil)
+                }
             }
         }
     }
 
-    /// Gently refreshes AirPods battery every 90s ONLY while AirPods are connected; stops immediately on disconnect.
+    /// Gently refreshes AirPods battery every 90s ONLY while AirPods are connected & awake; stops immediately on disconnect/sleep.
     private func ensureAirPodsRefreshTimer() {
-        guard airpodsRefreshTimer == nil else { return }
+        guard !isPollingSuspended, airpodsRefreshTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: btQueue)
         timer.schedule(deadline: .now() + 90.0, repeating: 90.0, leeway: .seconds(10))
         timer.setEventHandler { [weak self] in
-            self?.refreshConnectedAirPodsSync()
+            self?.refreshConnectedAirPodsSync(force: true)
         }
         timer.resume()
         airpodsRefreshTimer = timer
@@ -210,9 +252,10 @@ final class AudioController {
         if cur.isBluetooth {
             // Brief settle so macOS Bluetooth daemon populates L/R/Case percentages on freshly connected AirPods
             btQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self = self else { return }
-                let battery = self.fetchBluetoothBatterySync(matching: cur.name)
+                guard let self = self, !self.isPollingSuspended else { return }
+                let battery = self.fetchBluetoothBatterySync(matching: cur.name, force: false)
                 if cur.isAirPods {
+                    self.lastKnownAirPodsDeviceID = cur.id
                     self.ensureAirPodsRefreshTimer()
                     DispatchQueue.main.async {
                         self.onAirPodsStatusChanged?(battery?.deviceName ?? cur.name, battery)
@@ -223,7 +266,8 @@ final class AudioController {
                 }
             }
         } else {
-            refreshConnectedAirPodsSync()
+            // Only checks whether AirPods disconnected — does NOT spawn system_profiler when AirPods remain connected!
+            refreshConnectedAirPodsSync(force: false)
             DispatchQueue.main.async { [weak self] in
                 self?.emitOutputChange(device: cur, battery: nil, showToast: false)
             }
@@ -239,9 +283,10 @@ final class AudioController {
         if let newID = newlyConnected.first,
            let dev = outputs.first(where: { $0.id == newID }) {
             btQueue.asyncAfter(deadline: .now() + 0.55) { [weak self] in
-                guard let self = self else { return }
-                let battery = self.fetchBluetoothBatterySync(matching: dev.name)
+                guard let self = self, !self.isPollingSuspended else { return }
+                let battery = self.fetchBluetoothBatterySync(matching: dev.name, force: false)
                 if dev.isAirPods {
+                    self.lastKnownAirPodsDeviceID = dev.id
                     self.ensureAirPodsRefreshTimer()
                     DispatchQueue.main.async {
                         self.onAirPodsStatusChanged?(battery?.deviceName ?? dev.name, battery)
@@ -252,7 +297,8 @@ final class AudioController {
                 }
             }
         } else {
-            refreshConnectedAirPodsSync()
+            // Only spawns system_profiler if AirPods presence actually changed (avoids USB/HDMI/driver churn!)
+            refreshConnectedAirPodsSync(force: false)
         }
     }
 
@@ -267,10 +313,6 @@ final class AudioController {
 
     // MARK: - Output Device Enumeration & One-Tap Switching
     func currentOutputDevice() -> AudioOutputDevice? {
-        let list = listOutputDevices()
-        if let def = list.first(where: { $0.isDefault }) {
-            return def
-        }
         guard let defID = defaultOutputDeviceID() else { return nil }
         return AudioOutputDevice(
             id: defID,
@@ -414,8 +456,18 @@ final class AudioController {
         return cachedCaseBatteryByDevice[key]
     }
 
-    /// Reads connected Bluetooth headset/AirPods battery levels on-demand (ONLY called on connect/switch, 0 idle polling).
-    func fetchBluetoothBatterySync(matching deviceName: String) -> BluetoothBatteryInfo? {
+    /// Reads connected Bluetooth headset/AirPods battery levels on-demand (coalesced within 4s to prevent double spawns).
+    func fetchBluetoothBatterySync(matching deviceName: String, force: Bool = false) -> BluetoothBatteryInfo? {
+        let now = CFAbsoluteTimeGetCurrent()
+        let targetLower = deviceName.lowercased()
+        if !force, (now - lastBTBatteryFetchTime) < 4.0, let cached = lastBTBatteryCache {
+            let cn = cached.deviceName.lowercased()
+            if cn == targetLower || cn.contains(targetLower) || targetLower.contains(cn) {
+                return cached
+            }
+        }
+        lastBTBatteryFetchTime = now
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
         proc.arguments = ["SPBluetoothDataType", "-json"]
@@ -431,7 +483,6 @@ final class AudioController {
                   let items = root["SPBluetoothDataType"] as? [[String: Any]] else {
                 return nil
             }
-            let targetLower = deviceName.lowercased()
             for item in items {
                 guard let connected = item["device_connected"] as? [[String: [String: Any]]] else { continue }
                 for entry in connected {
@@ -458,13 +509,15 @@ final class AudioController {
                             let effectiveCase = liveCase
                                 ?? cachedCaseBattery(forKey: nl)
                                 ?? cachedCaseBattery(forKey: targetLower)
-                            return BluetoothBatteryInfo(
+                            let info = BluetoothBatteryInfo(
                                 deviceName: name,
                                 left: left,
                                 right: right,
                                 caseLevel: effectiveCase,
                                 main: main
                             )
+                            lastBTBatteryCache = info
+                            return info
                         }
                     }
                 }
@@ -614,14 +667,14 @@ final class AudioController {
     /// Refreshes live AirPods battery once on demand on `.utility` queue (used when opening AirPods Inspector).
     func refreshConnectedAirPodsBatteryNow() {
         btQueue.async { [weak self] in
-            self?.refreshConnectedAirPodsSync()
+            self?.refreshConnectedAirPodsSync(force: true)
         }
     }
 
     /// Installs real-time CoreAudio listeners on 'lstm' & 'iesb' ONLY while the AirPods Inspector is open.
-    func startObservingAirPodsControl(onChange: @escaping (AirPodsControlSnapshot?) -> Void) {
+    func startObservingAirPodsControl(deviceID: AudioDeviceID? = nil, onChange: @escaping (AirPodsControlSnapshot?) -> Void) {
         stopObservingAirPodsControl()
-        guard let devID = findAirPodsControlDeviceID() else { return }
+        guard let devID = deviceID ?? findAirPodsControlDeviceID() else { return }
         observedAirPodsDeviceID = devID
 
         var lstmAddr = AudioObjectPropertyAddress(
@@ -730,8 +783,10 @@ final class AudioController {
         let size = UInt32(MemoryLayout<Float32>.size)
 
         // Unmute automatically if raising volume above 0
-        if vol > 0.005 && isMuted() {
-            setMuted(false)
+        var currentlyMuted = isMuted(device: dev)
+        if vol > 0.005 && currentlyMuted {
+            setMuted(false, device: dev)
+            currentlyMuted = false
         }
 
         var address = AudioObjectPropertyAddress(
@@ -753,19 +808,8 @@ final class AudioController {
         }
 
         if showOSD {
-            TBShowVolumeOSD(vol, isMuted())
+            TBShowVolumeOSD(vol, currentlyMuted)
         }
-    }
-
-    func stepVolume(delta: Float) -> Float {
-        if TBIsAccessibilityTrusted(false) {
-            // Native macOS HID volume step (triggers real macOS 27 Control Center HUD)
-            TBPostAuxKey(delta >= 0 ? 0 : 1, false)
-            return getVolume()
-        }
-        let next = max(0.0, min(1.0, getVolume() + delta))
-        setVolume(next, showOSD: true)
-        return next
     }
 
     /// Fine-grained 1/64th native macOS HID volume step (triggers real macOS 27 HUD!)
@@ -785,6 +829,10 @@ final class AudioController {
 
     func isMuted() -> Bool {
         guard let dev = defaultOutputDeviceID() else { return false }
+        return isMuted(device: dev)
+    }
+
+    private func isMuted(device dev: AudioDeviceID) -> Bool {
         var muted: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         var address = AudioObjectPropertyAddress(
@@ -801,6 +849,10 @@ final class AudioController {
 
     func setMuted(_ muted: Bool) {
         guard let dev = defaultOutputDeviceID() else { return }
+        setMuted(muted, device: dev)
+    }
+
+    private func setMuted(_ muted: Bool, device dev: AudioDeviceID) {
         var val: UInt32 = muted ? 1 : 0
         let size = UInt32(MemoryLayout<UInt32>.size)
         var address = AudioObjectPropertyAddress(

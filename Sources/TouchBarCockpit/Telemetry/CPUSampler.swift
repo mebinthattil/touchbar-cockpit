@@ -3,6 +3,7 @@ import Darwin
 import CPrivateAPIs
 
 final class CPUSampler {
+    private let hostPort: mach_port_t = mach_host_self()
     private var prevTicks: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
     let eCoreCount: Int
 
@@ -16,6 +17,10 @@ final class CPUSampler {
         }
     }
 
+    deinit {
+        mach_port_deallocate(mach_task_self_, hostPort)
+    }
+
     struct Sample {
         let total: Double
         let user: Double
@@ -25,8 +30,8 @@ final class CPUSampler {
     }
 
     private static func readLoadAvg1m() -> Double {
-        var avg: [Double] = [0]
-        return getloadavg(&avg, 1) > 0 ? avg[0] : 0
+        var avg: Double = 0
+        return getloadavg(&avg, 1) > 0 ? avg : 0
     }
 
     func sample() -> Sample {
@@ -35,7 +40,7 @@ final class CPUSampler {
         var numCPUInfo: mach_msg_type_number_t = 0
 
         let kr = host_processor_info(
-            mach_host_self(),
+            hostPort,
             PROCESSOR_CPU_LOAD_INFO,
             &numCPUs,
             &cpuInfo,
@@ -54,20 +59,17 @@ final class CPUSampler {
         }
 
         let count = Int(numCPUs)
-        var current: [(user: UInt64, system: UInt64, idle: UInt64, nice: UInt64)] = []
-        current.reserveCapacity(count)
-
-        for i in 0..<count {
-            let base = Int(CPU_STATE_MAX) * i
-            let u = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_USER)]))
-            let s = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_SYSTEM)]))
-            let id = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_IDLE)]))
-            let n = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_NICE)]))
-            current.append((u, s, id, n))
-        }
-
-        guard prevTicks.count == count else {
-            prevTicks = current
+        if prevTicks.count != count {
+            prevTicks.removeAll(keepingCapacity: true)
+            prevTicks.reserveCapacity(count)
+            for i in 0..<count {
+                let base = Int(CPU_STATE_MAX) * i
+                let u = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_USER)]))
+                let s = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_SYSTEM)]))
+                let id = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_IDLE)]))
+                let n = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_NICE)]))
+                prevTicks.append((u, s, id, n))
+            }
             return Sample(total: 0, user: 0, system: 0, loadAvg1m: load1m, perCore: Array(repeating: 0, count: count))
         }
 
@@ -78,12 +80,19 @@ final class CPUSampler {
         perCore.reserveCapacity(count)
 
         for i in 0..<count {
-            let du = current[i].user &- prevTicks[i].user
-            let ds = current[i].system &- prevTicks[i].system
-            let di = current[i].idle &- prevTicks[i].idle
-            let dn = current[i].nice &- prevTicks[i].nice
-            let dTotal = du + ds + di + dn
+            let base = Int(CPU_STATE_MAX) * i
+            let u = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_USER)]))
+            let s = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_SYSTEM)]))
+            let id = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_IDLE)]))
+            let n = UInt64(bitPattern: Int64(info[base + Int(CPU_STATE_NICE)]))
 
+            let du = u &- prevTicks[i].user
+            let ds = s &- prevTicks[i].system
+            let di = id &- prevTicks[i].idle
+            let dn = n &- prevTicks[i].nice
+            prevTicks[i] = (u, s, id, n)
+
+            let dTotal = du + ds + di + dn
             totalUser += du + dn
             totalSys += ds
             totalAll += dTotal
@@ -95,8 +104,6 @@ final class CPUSampler {
                 perCore.append(0)
             }
         }
-
-        prevTicks = current
 
         guard totalAll > 0 else {
             return Sample(total: 0, user: 0, system: 0, loadAvg1m: load1m, perCore: perCore)
@@ -112,23 +119,23 @@ final class CPUSampler {
     private static var prevProcCPUNs: [Int32: UInt64] = [:]
     private static var prevProcSampleTime: CFAbsoluteTime = 0
 
-    /// Zero-fork native top-CPU process sampler using libproc (`TBReadProcessSnapshots`).
+    /// Zero-fork, zero-ObjC-churn native top-CPU process sampler using libproc (`TBReadProcessSnapshotsRaw`).
     static func fetchTopProcesses(limit: Int = 3) -> [(name: String, pct: Double)] {
         topProcLock.lock()
         var prevMap = prevProcCPUNs
         var prevT = prevProcSampleTime
         topProcLock.unlock()
 
+        let maxProcs: Int32 = 2048
+        var buffer = [TBProcessSnapshot](repeating: TBProcessSnapshot(), count: Int(maxProcs))
+
         var now = CFAbsoluteTimeGetCurrent()
         // If first open (or stale > 10s), take a brief 180ms baseline delta on this background thread
         if prevMap.isEmpty || (now - prevT) > 10.0 {
-            let base = TBReadProcessSnapshots()
+            let count = Int(TBReadProcessSnapshotsRaw(&buffer, maxProcs))
             prevMap.removeAll(keepingCapacity: true)
-            for row in base {
-                if let pid = (row["pid"] as? NSNumber)?.int32Value,
-                   let ns = (row["cpuNs"] as? NSNumber)?.uint64Value {
-                    prevMap[pid] = ns
-                }
+            for i in 0..<count {
+                prevMap[buffer[i].pid] = buffer[i].cpuNs
             }
             prevT = now
             Thread.sleep(forTimeInterval: 0.18)
@@ -136,21 +143,29 @@ final class CPUSampler {
         }
 
         let dtNs = max(1_000_000.0, (now - prevT) * 1_000_000_000.0)
-        let current = TBReadProcessSnapshots()
+        let count = Int(TBReadProcessSnapshotsRaw(&buffer, maxProcs))
         var nextMap: [Int32: UInt64] = [:]
-        nextMap.reserveCapacity(current.count)
+        nextMap.reserveCapacity(count)
 
-        var scored: [(name: String, pct: Double)] = []
-        for row in current {
-            guard let pid = (row["pid"] as? NSNumber)?.int32Value,
-                  let name = row["name"] as? String,
-                  let ns = (row["cpuNs"] as? NSNumber)?.uint64Value else { continue }
+        // Track only top-K indices before converting C strings to Swift String!
+        var topIdxPct: [(idx: Int, pct: Double)] = []
+        topIdxPct.reserveCapacity(limit + 1)
+
+        for i in 0..<count {
+            let pid = buffer[i].pid
+            let ns = buffer[i].cpuNs
             nextMap[pid] = ns
             if let oldNs = prevMap[pid], ns >= oldNs {
                 let dNs = Double(ns - oldNs)
                 let pct = (dNs / dtNs) * 100.0
                 if pct >= 0.2 {
-                    scored.append((name, pct))
+                    if topIdxPct.count < limit || pct > topIdxPct[topIdxPct.count - 1].pct {
+                        topIdxPct.append((i, pct))
+                        topIdxPct.sort { $0.pct > $1.pct }
+                        if topIdxPct.count > limit {
+                            topIdxPct.removeLast()
+                        }
+                    }
                 }
             }
         }
@@ -160,7 +175,12 @@ final class CPUSampler {
         prevProcSampleTime = now
         topProcLock.unlock()
 
-        scored.sort { $0.pct > $1.pct }
-        return Array(scored.prefix(limit))
+        return topIdxPct.map { item in
+            let name = withUnsafeBytes(of: buffer[item.idx].name) { raw -> String in
+                let ptr = raw.baseAddress!.assumingMemoryBound(to: CChar.self)
+                return String(cString: ptr)
+            }
+            return (name, item.pct)
+        }
     }
 }
