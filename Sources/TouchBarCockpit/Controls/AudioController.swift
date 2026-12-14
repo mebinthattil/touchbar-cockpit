@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreAudio
 import AudioToolbox
@@ -126,11 +127,44 @@ final class AudioController {
     private var observedAirPodsModeListener: AudioObjectPropertyListenerBlock?
     private var observedAirPodsEarListener: AudioObjectPropertyListenerBlock?
 
+    // Event-driven OS-wide Microphone Activity & Mute State (dedicated queue, zero polling!)
+    private static let autoMuteMicDefaultsKey = "TouchBarCockpit.autoMuteMicWhenIdle"
+    private static let savedMicGainDefaultsKey = "TouchBarCockpit.savedMicGainByUID"
+    private let micQueue = DispatchQueue(label: "com.mebin.touchbarcockpit.mic", qos: .userInteractive)
+    private var observedInputDeviceListeners: [AudioDeviceID: (run: AudioObjectPropertyListenerBlock?, mute: AudioObjectPropertyListenerBlock?, vol: AudioObjectPropertyListenerBlock?)] = [:]
+    private var savedInputVolumeByDevice: [AudioDeviceID: Float32] = [:]
+    private var savedInputVolumeByUID: [String: Float32] = {
+        guard let raw = UserDefaults.standard.dictionary(forKey: AudioController.savedMicGainDefaultsKey) as? [String: NSNumber] else {
+            return [:]
+        }
+        var out: [String: Float32] = [:]
+        for (k, v) in raw {
+            let f = v.floatValue
+            if f >= 0.05 && f <= 1.0 { out[k] = f }
+        }
+        return out
+    }()
+    private var unmutableInputDeviceIDs: Set<AudioDeviceID> = []
+    private var enforceRateByDevice: [AudioDeviceID: (windowStart: CFAbsoluteTime, count: Int)] = [:]
+    private let micStateLock = NSLock()
+    private var isMicInUseState: Bool = false
+    private var isSystemMicMutedState: Bool = false
+    private var autoMuteMicWhenIdleState: Bool = UserDefaults.standard.bool(forKey: AudioController.autoMuteMicDefaultsKey)
+    private var pendingAutoMuteWorkItem: DispatchWorkItem? = nil
+    private var pendingUnmuteVerifyItems: [DispatchWorkItem] = []
+    private var lastMicRequestFlashTime: CFAbsoluteTime = 0
+
     /// Fired on DispatchQueue.main when a Bluetooth headset connects or default output changes (event-driven, 0 polling).
     var onOutputDeviceChanged: ((_ device: AudioOutputDevice, _ battery: BluetoothBatteryInfo?, _ showToast: Bool) -> Void)?
 
     /// Fired on DispatchQueue.main whenever connected AirPods presence or battery changes (nil when disconnected).
     var onAirPodsStatusChanged: ((_ deviceName: String?, _ battery: BluetoothBatteryInfo?) -> Void)?
+
+    /// Fired on DispatchQueue.main whenever any app starts/stops using a microphone or OS mic mute changes (0 polling).
+    var onMicStatusChanged: ((_ isInUse: Bool, _ isMuted: Bool) -> Void)?
+
+    /// Fired on DispatchQueue.main when an app opens the microphone while OS mic is muted (drives full-bar alert flash).
+    var onMicRequestedWhileMuted: ((_ appName: String) -> Void)?
 
     // MARK: - Event-Driven CoreAudio Output & AirPods Connection Listeners (Zero Polling)
     func startDeviceObservers() {
@@ -166,9 +200,25 @@ final class AudioController {
             self?.handleDeviceListChanged()
         }
 
-        // Populate connected AirPods immediately on launch (if already paired & active)
+        var defaultInAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultInAddr,
+            micQueue
+        ) { [weak self] _, _ in
+            self?.handleDefaultInputChanged()
+        }
+
+        // Populate connected AirPods & Microphone observers immediately on launch (0 polling)
         btQueue.async { [weak self] in
             self?.refreshConnectedAirPodsSync(force: true)
+        }
+        micQueue.async { [weak self] in
+            self?.refreshInputDeviceObserversSync(forceNotify: true, initialStartup: true)
         }
     }
 
@@ -299,6 +349,755 @@ final class AudioController {
         } else {
             // Only spawns system_profiler if AirPods presence actually changed (avoids USB/HDMI/driver churn!)
             refreshConnectedAirPodsSync(force: false)
+        }
+        // Keep event-driven mic activity/mute observers in sync when mics connect/disconnect
+        micQueue.async { [weak self] in
+            self?.refreshInputDeviceObserversSync(forceNotify: false)
+        }
+    }
+
+    // MARK: - Event-Driven OS-Wide Microphone Activity & Hardware Mute (Zero Polling)
+    var isMicInUse: Bool {
+        micStateLock.lock()
+        defer { micStateLock.unlock() }
+        return isMicInUseState
+    }
+
+    var isSystemMicMuted: Bool {
+        micStateLock.lock()
+        defer { micStateLock.unlock() }
+        return isSystemMicMutedState
+    }
+
+    var autoMuteMicWhenIdle: Bool {
+        micStateLock.lock()
+        defer { micStateLock.unlock() }
+        return autoMuteMicWhenIdleState
+    }
+
+    func setAutoMuteMicWhenIdle(_ enabled: Bool) {
+        micStateLock.lock()
+        autoMuteMicWhenIdleState = enabled
+        let currentlyInUse = isMicInUseState
+        micStateLock.unlock()
+        UserDefaults.standard.set(enabled, forKey: Self.autoMuteMicDefaultsKey)
+
+        // If enabling idle auto-mute while no call is active, immediately mute all OS microphones
+        if enabled && !currentlyInUse {
+            setSystemMicMuted(true)
+        }
+    }
+
+    @discardableResult
+    func toggleSystemMicMute() -> Bool {
+        let next = !isSystemMicMuted
+        setSystemMicMuted(next)
+        return next
+    }
+
+    func setSystemMicMuted(_ muted: Bool) {
+        micStateLock.lock()
+        isSystemMicMutedState = muted
+        let inUse = isMicInUseState
+        micStateLock.unlock()
+
+        micQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pendingAutoMuteWorkItem?.cancel()
+            self.pendingAutoMuteWorkItem = nil
+            for w in self.pendingUnmuteVerifyItems { w.cancel() }
+            self.pendingUnmuteVerifyItems.removeAll()
+            self.enforceRateByDevice.removeAll()
+            let inputs = self.listRealInputDeviceIDs()
+            for devID in inputs {
+                self.applyInputMute(muted, to: devID)
+            }
+            // Mission-critical unmute verification: re-verify after AirPods HFP / WebRTC settle
+            // so tapping UNMUTE is 100% guaranteed to leave every microphone live and audible!
+            if !muted {
+                for delay in [0.15, 0.45] {
+                    let item = DispatchWorkItem { [weak self] in
+                        guard let self = self, !self.isSystemMicMuted else { return }
+                        for devID in self.listRealInputDeviceIDs() {
+                            if !self.isDeviceInputUnmutedAndAudible(devID) {
+                                self.applyInputMute(false, to: devID)
+                            }
+                        }
+                    }
+                    self.pendingUnmuteVerifyItems.append(item)
+                    self.micQueue.asyncAfter(deadline: .now() + delay, execute: item)
+                }
+            }
+            self.evaluateMicStatusSync(forceNotify: true)
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            self?.onMicStatusChanged?(inUse, muted)
+        }
+    }
+
+    /// Re-attaches input observers and reconciles mute state cleanly after macOS wakes from sleep.
+    func reconcileMicStateAfterWake() {
+        micQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.enforceRateByDevice.removeAll()
+            self.refreshInputDeviceObserversSync(forceNotify: true, initialStartup: false)
+            if self.isSystemMicMuted {
+                for devID in self.listRealInputDeviceIDs() {
+                    if !self.unmutableInputDeviceIDs.contains(devID),
+                       !self.isDeviceInputStrictlyMuted(devID) {
+                        self.applyInputMute(true, to: devID)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronously restores all OS microphones when TouchBarCockpit quits so mics are NEVER left stuck at 0% gain.
+    func restoreMicrophonesOnTerminationSync() {
+        guard isSystemMicMuted else { return }
+        micQueue.sync {
+            pendingAutoMuteWorkItem?.cancel()
+            pendingAutoMuteWorkItem = nil
+            for w in pendingUnmuteVerifyItems { w.cancel() }
+            pendingUnmuteVerifyItems.removeAll()
+            for devID in listRealInputDeviceIDs() {
+                applyInputMute(false, to: devID)
+            }
+            micStateLock.lock()
+            isSystemMicMutedState = false
+            micStateLock.unlock()
+        }
+    }
+
+    private func handleDefaultInputChanged() {
+        if let defID = defaultInputDeviceID() {
+            if isSystemMicMuted {
+                // If user locked OS-wide mute and switches input devices mid-call, keep new mic muted!
+                applyInputMute(true, to: defID)
+            } else if !isDeviceInputUnmutedAndAudible(defID) {
+                // If user is LIVE (unmuted) and macOS switches default mic (e.g. AirPods -> Built-in mid-meeting),
+                // guarantee the fallback mic is NOT left stuck at mute=1 / vol=0.0 from an earlier idle mute!
+                applyInputMute(false, to: defID)
+            }
+        }
+        evaluateMicStatusSync(forceNotify: false)
+    }
+
+    private func refreshInputDeviceObserversSync(forceNotify: Bool, initialStartup: Bool = false) {
+        let currentIDs = Set(listRealInputDeviceIDs())
+        let existingIDs = Set(observedInputDeviceListeners.keys)
+
+        // Detach listeners from removed devices
+        for removed in existingIDs.subtracting(currentIDs) {
+            if let triple = observedInputDeviceListeners.removeValue(forKey: removed) {
+                if let runBlk = triple.run {
+                    var addr = AudioObjectPropertyAddress(
+                        mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                        mScope: kAudioObjectPropertyScopeGlobal,
+                        mElement: kAudioObjectPropertyElementMain
+                    )
+                    AudioObjectRemovePropertyListenerBlock(removed, &addr, micQueue, runBlk)
+                }
+                if let muteBlk = triple.mute {
+                    var addr = AudioObjectPropertyAddress(
+                        mSelector: kAudioDevicePropertyMute,
+                        mScope: kAudioDevicePropertyScopeInput,
+                        mElement: kAudioObjectPropertyElementMain
+                    )
+                    AudioObjectRemovePropertyListenerBlock(removed, &addr, micQueue, muteBlk)
+                }
+                if let volBlk = triple.vol {
+                    var addr = AudioObjectPropertyAddress(
+                        mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                        mScope: kAudioDevicePropertyScopeInput,
+                        mElement: kAudioObjectPropertyElementMain
+                    )
+                    AudioObjectRemovePropertyListenerBlock(removed, &addr, micQueue, volBlk)
+                }
+            }
+            savedInputVolumeByDevice.removeValue(forKey: removed)
+            unmutableInputDeviceIDs.remove(removed)
+            enforceRateByDevice.removeValue(forKey: removed)
+        }
+
+        // Attach event-driven listeners to newly added input devices
+        let keepMuted = isSystemMicMuted
+        for added in currentIDs.subtracting(existingIDs) {
+            if keepMuted {
+                applyInputMute(true, to: added)
+            } else if !isDeviceInputUnmutedAndAudible(added) {
+                // Newly connected mic while user is live/unmuted: ensure it isn't stuck at vol=0.0 from a prior session
+                applyInputMute(false, to: added)
+            }
+            var runBlkOut: AudioObjectPropertyListenerBlock? = nil
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(added, &runAddr) {
+                let blk: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.evaluateMicStatusSync(forceNotify: false)
+                }
+                if AudioObjectAddPropertyListenerBlock(added, &runAddr, micQueue, blk) == noErr {
+                    runBlkOut = blk
+                }
+            }
+
+            var muteBlkOut: AudioObjectPropertyListenerBlock? = nil
+            var muteAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(added, &muteAddr) {
+                let blk: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.enforceOrSyncMicMuteChange(on: added)
+                }
+                if AudioObjectAddPropertyListenerBlock(added, &muteAddr, micQueue, blk) == noErr {
+                    muteBlkOut = blk
+                }
+            }
+
+            // Also watch input gain so WebRTC AGC / Google Meet can't crank gain back up while OS-muted!
+            var volBlkOut: AudioObjectPropertyListenerBlock? = nil
+            var volAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectHasProperty(added, &volAddr) {
+                let blk: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                    self?.enforceOrSyncMicMuteChange(on: added)
+                }
+                if AudioObjectAddPropertyListenerBlock(added, &volAddr, micQueue, blk) == noErr {
+                    volBlkOut = blk
+                }
+            }
+
+            observedInputDeviceListeners[added] = (runBlkOut, muteBlkOut, volBlkOut)
+        }
+
+        evaluateMicStatusSync(forceNotify: forceNotify, initialStartup: initialStartup)
+    }
+
+    /// Enforces our OS-wide mute lock when WebRTC / Google Meet / Bluetooth HFP tries to unmute or raise gain behind our back!
+    /// Never promotes transient hardware/HFP mute glitches into a lock while user is LIVE on a call.
+    private func enforceOrSyncMicMuteChange(on deviceID: AudioDeviceID) {
+        guard !unmutableInputDeviceIDs.contains(deviceID) else { return }
+        guard isSystemMicMuted else { return }
+
+        // Fast path: if already strictly muted (e.g. CoreAudio echo of our own write), do nothing!
+        guard !isDeviceInputStrictlyMuted(deviceID) else { return }
+
+        // Hard per-device burst cap (max 4 re-enforcements / 2s) so no stubborn driver can ever loop!
+        let now = CFAbsoluteTimeGetCurrent()
+        var rate = enforceRateByDevice[deviceID] ?? (windowStart: now, count: 0)
+        if (now - rate.windowStart) > 2.0 {
+            rate = (windowStart: now, count: 0)
+        }
+        guard rate.count < 4 else { return }
+        rate.count += 1
+        enforceRateByDevice[deviceID] = rate
+
+        applyInputMute(true, to: deviceID)
+    }
+
+    private func evaluateMicStatusSync(forceNotify: Bool, initialStartup: Bool = false) {
+        let inputs = listRealInputDeviceIDs()
+        // Real hardware mics already exclude Aggregate/TouchBarCockpit/CabinStage, so DeviceIsRunningSomewhere is 100% reliable!
+        let inUse = inputs.contains { isDeviceRunningSomewhere($0) }
+
+        micStateLock.lock()
+        let wasInUse = isMicInUseState
+        let autoMute = autoMuteMicWhenIdleState
+        let curMutedState = isSystemMicMutedState
+        micStateLock.unlock()
+
+        // Determine authoritative mute state: NEVER let WebRTC/HFP silently unmute our locked mic!
+        var mutedNow = curMutedState
+        if initialStartup {
+            if autoMute && !inUse {
+                for devID in inputs {
+                    applyInputMute(true, to: devID)
+                }
+                mutedNow = true
+            } else if !curMutedState, let defIn = defaultInputDeviceID(), inputs.contains(defIn), isDeviceInputMuted(defIn) {
+                mutedNow = true
+            }
+        }
+
+        // If mic is locked muted and a call just started, re-assert mute immediately + after Bluetooth HFP settles!
+        if mutedNow && inUse {
+            for devID in inputs {
+                if !isDeviceInputStrictlyMuted(devID) {
+                    applyInputMute(true, to: devID)
+                }
+            }
+            if !wasInUse {
+                for delay in [0.20, 0.65] {
+                    micQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self = self, self.isSystemMicMuted else { return }
+                        for devID in self.listRealInputDeviceIDs() {
+                            if !self.unmutableInputDeviceIDs.contains(devID),
+                               !self.isDeviceInputStrictlyMuted(devID) {
+                                self.applyInputMute(true, to: devID)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Handle auto-mute when a call ends (3.0s grace + double-check prevents false re-mute during Meet/Zoom device switches)
+        if inUse {
+            pendingAutoMuteWorkItem?.cancel()
+            pendingAutoMuteWorkItem = nil
+        } else if wasInUse && !inUse && autoMute && !mutedNow {
+            pendingAutoMuteWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self, self.autoMuteMicWhenIdle else { return }
+                let curInputs = self.listRealInputDeviceIDs()
+                let stillRunning = curInputs.contains { self.isDeviceRunningSomewhere($0) }
+                guard !stillRunning, !self.isMicInUse else { return }
+                for devID in curInputs {
+                    self.applyInputMute(true, to: devID)
+                }
+                self.micStateLock.lock()
+                self.isSystemMicMutedState = true
+                self.micStateLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onMicStatusChanged?(false, true)
+                }
+            }
+            pendingAutoMuteWorkItem = work
+            micQueue.asyncAfter(deadline: .now() + 3.0, execute: work)
+        }
+
+        micStateLock.lock()
+        let changed = forceNotify || (isMicInUseState != inUse) || (isSystemMicMutedState != mutedNow)
+        isMicInUseState = inUse
+        isSystemMicMutedState = mutedNow
+        micStateLock.unlock()
+
+        if changed {
+            DispatchQueue.main.async { [weak self] in
+                self?.onMicStatusChanged?(inUse, mutedNow)
+            }
+        }
+
+        // Fire full-bar alert flash when an app newly opens a mic while OS mic is muted!
+        if !wasInUse && inUse && mutedNow {
+            let now = CFAbsoluteTimeGetCurrent()
+            if (now - lastMicRequestFlashTime) >= 3.0 {
+                lastMicRequestFlashTime = now
+                let procName = activeInputProcessInfo().appName
+                DispatchQueue.main.async { [weak self] in
+                    let fallbackFront = NSWorkspace.shared.frontmostApplication?.localizedName
+                    let requester = procName ?? fallbackFront.map { Self.cleanMicRequesterName($0) } ?? "An App"
+                    self?.onMicRequestedWhileMuted?(requester)
+                }
+            }
+        }
+    }
+
+    private func defaultInputDeviceID() -> AudioDeviceID? {
+        var deviceID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        return (status == noErr && deviceID != 0) ? deviceID : nil
+    }
+
+    private func listRealInputDeviceIDs() -> [AudioDeviceID] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &byteSize
+        ) == noErr, byteSize > 0 else { return [] }
+
+        let count = Int(byteSize) / MemoryLayout<AudioDeviceID>.size
+        var ids = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &byteSize,
+            &ids
+        ) == noErr else { return [] }
+
+        var result: [AudioDeviceID] = []
+        for id in ids {
+            guard hasInputStreams(id) else { continue }
+            let transport = deviceTransportType(id)
+            if transport == kAudioDeviceTransportTypeAggregate { continue }
+            if let name = deviceName(id) {
+                let lower = name.lowercased()
+                if lower.contains("touchbarcockpit")
+                    || lower.contains("cabinstage")
+                    || lower.contains("cadefaultdeviceaggregate")
+                    || lower.contains("microsoft teams")
+                    || lower.contains("zoomaudio")
+                    || lower.contains("blackhole")
+                    || lower.contains("background music") {
+                    continue
+                }
+            }
+            result.append(id)
+        }
+        return result
+    }
+
+    private func hasInputStreams(_ deviceID: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &byteSize) == noErr,
+              byteSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return false
+        }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(byteSize), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &byteSize, raw) == noErr else {
+            return false
+        }
+        let abl = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        var channels: UInt32 = 0
+        for b in abl {
+            channels += b.mNumberChannels
+        }
+        return channels > 0
+    }
+
+    private func isDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectHasProperty(deviceID, &addr),
+              AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &running) == noErr else {
+            return false
+        }
+        return running != 0
+    }
+
+    private func activeInputProcessInfo() -> (active: Bool, appName: String?) {
+        let selfPID = getpid()
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var byteSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &byteSize) == noErr,
+              byteSize > 0 else {
+            return (true, nil) // Fallback: trust deviceIsRunningSomewhere if process list unavailable
+        }
+        let count = Int(byteSize) / MemoryLayout<AudioObjectID>.size
+        var objs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddr, 0, nil, &byteSize, &objs) == noErr else {
+            return (true, nil)
+        }
+        var runInAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for obj in objs {
+            var running: UInt32 = 0
+            var rsz = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(obj, &runInAddr, 0, nil, &rsz, &running) == noErr,
+                  running != 0 else { continue }
+            var pid: pid_t = 0
+            var psz = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(obj, &pidAddr, 0, nil, &psz, &pid) == noErr, pid != selfPID {
+                if let app = NSRunningApplication(processIdentifier: pid),
+                   let bid = app.bundleIdentifier?.lowercased(),
+                   bid.contains("cabinstage") || bid.contains("touchbarcockpit") {
+                    continue
+                }
+                return (true, Self.friendlyAppName(forPID: pid))
+            }
+        }
+        return (false, nil)
+    }
+
+    private static func friendlyAppName(forPID pid: pid_t) -> String {
+        if let app = NSRunningApplication(processIdentifier: pid),
+           let name = app.localizedName, !name.isEmpty {
+            return cleanMicRequesterName(name)
+        }
+        var buf = [CChar](repeating: 0, count: 256)
+        if proc_name(pid, &buf, UInt32(buf.count)) > 0 {
+            let raw = String(cString: buf)
+            if !raw.isEmpty {
+                return cleanMicRequesterName(raw)
+            }
+        }
+        return "App"
+    }
+
+    private static func cleanMicRequesterName(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("avconferenced") || lower.contains("facetime") { return "FaceTime" }
+        if lower.contains("chrome") { return "Chrome" }
+        if lower.contains("zen") { return "Zen Browser" }
+        if lower.contains("firefox") || lower.contains("plugin-container") { return "Browser" }
+        if lower.contains("safari") || lower.contains("webkit") { return "Safari" }
+        if lower.contains("discord") { return "Discord" }
+        if lower.contains("teams") { return "Teams" }
+        if lower.contains("zoom") { return "Zoom" }
+        if lower.contains("whatsapp") { return "WhatsApp" }
+        if lower.contains("slack") { return "Slack" }
+        if lower.contains("meet") { return "Meet" }
+        // Strip common " Helper (...)" suffix from Chromium/Electron helper processes
+        if let range = raw.range(of: " Helper") {
+            let base = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+            if !base.isEmpty { return base }
+        }
+        return raw
+    }
+
+    private func isDeviceInputMuted(_ dev: AudioDeviceID) -> Bool {
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectHasProperty(dev, &muteAddr),
+           AudioObjectGetPropertyData(dev, &muteAddr, 0, nil, &size, &muted) == noErr {
+            return muted != 0
+        }
+        // Fallback for devices without a mute switch: check input volume scalar
+        var volAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var vol: Float32 = 1.0
+        var vsz = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectHasProperty(dev, &volAddr),
+           AudioObjectGetPropertyData(dev, &volAddr, 0, nil, &vsz, &vol) == noErr {
+            return vol <= 0.001
+        }
+        return false
+    }
+
+    /// True only when BOTH hardware mute (if settable) is 1 AND input gain (if settable) is 0.0.
+    private func isDeviceInputStrictlyMuted(_ dev: AudioDeviceID) -> Bool {
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var muteSettable: DarwinBoolean = false
+        if AudioObjectHasProperty(dev, &muteAddr),
+           AudioObjectIsPropertySettable(dev, &muteAddr, &muteSettable) == noErr,
+           muteSettable.boolValue {
+            var muted: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(dev, &muteAddr, 0, nil, &size, &muted) == noErr, muted == 0 {
+                return false
+            }
+        }
+        var volAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if !AudioObjectHasProperty(dev, &volAddr) {
+            volAddr.mSelector = kAudioDevicePropertyVolumeScalar
+        }
+        var volSettable: DarwinBoolean = false
+        if AudioObjectHasProperty(dev, &volAddr),
+           AudioObjectIsPropertySettable(dev, &volAddr, &volSettable) == noErr,
+           volSettable.boolValue {
+            var vol: Float32 = 0
+            var vsz = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(dev, &volAddr, 0, nil, &vsz, &vol) == noErr, vol > 0.01 {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// True only when hardware mute (if settable) is 0 AND input gain (if settable) is audible (>= 0.15).
+    private func isDeviceInputUnmutedAndAudible(_ dev: AudioDeviceID) -> Bool {
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var muteSettable: DarwinBoolean = false
+        if AudioObjectHasProperty(dev, &muteAddr),
+           AudioObjectIsPropertySettable(dev, &muteAddr, &muteSettable) == noErr,
+           muteSettable.boolValue {
+            var muted: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(dev, &muteAddr, 0, nil, &size, &muted) == noErr, muted != 0 {
+                return false
+            }
+        }
+        var volAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if !AudioObjectHasProperty(dev, &volAddr) {
+            volAddr.mSelector = kAudioDevicePropertyVolumeScalar
+        }
+        var volSettable: DarwinBoolean = false
+        if AudioObjectHasProperty(dev, &volAddr),
+           AudioObjectIsPropertySettable(dev, &volAddr, &volSettable) == noErr,
+           volSettable.boolValue {
+            var vol: Float32 = 1.0
+            var vsz = UInt32(MemoryLayout<Float32>.size)
+            if AudioObjectGetPropertyData(dev, &volAddr, 0, nil, &vsz, &vol) == noErr, vol < 0.15 {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func deviceUID(_ deviceID: AudioDeviceID) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<CFString?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &cfUID) == noErr,
+              let uid = cfUID?.takeRetainedValue() as String?, !uid.isEmpty else {
+            return nil
+        }
+        return uid
+    }
+
+    private func savePreMuteGain(_ gain: Float32, for dev: AudioDeviceID) {
+        guard gain >= 0.05 && gain <= 1.0 else { return }
+        if savedInputVolumeByDevice[dev] == nil {
+            savedInputVolumeByDevice[dev] = gain
+        }
+        if let uid = deviceUID(dev) {
+            let prev = savedInputVolumeByUID[uid]
+            if prev == nil || abs((prev ?? 0) - gain) > 0.02 {
+                savedInputVolumeByUID[uid] = gain
+                UserDefaults.standard.set(savedInputVolumeByUID, forKey: Self.savedMicGainDefaultsKey)
+            }
+        }
+    }
+
+    private func restoredAudibleGain(for dev: AudioDeviceID) -> Float32 {
+        let mem = savedInputVolumeByDevice.removeValue(forKey: dev)
+        let persisted = deviceUID(dev).flatMap { savedInputVolumeByUID[$0] }
+        let raw = mem ?? persisted ?? 0.85
+        // Safety floor: never restore a dead/whisper-quiet gain when user taps UNMUTE!
+        return max(0.45, min(1.0, raw))
+    }
+
+    private func applyInputMute(_ muted: Bool, to dev: AudioDeviceID) {
+        // Belt-and-suspenders OS mute: set BOTH hardware Mute=1 AND input gain=0.0 (saved & restored on unmute!)
+        // so WebRTC / Chrome / Google Meet / Bluetooth HFP cannot leak audio by ignoring either property.
+        var muteAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var muteSettable: DarwinBoolean = false
+        if AudioObjectHasProperty(dev, &muteAddr),
+           AudioObjectIsPropertySettable(dev, &muteAddr, &muteSettable) == noErr,
+           muteSettable.boolValue {
+            var val: UInt32 = muted ? 1 : 0
+            AudioObjectSetPropertyData(dev, &muteAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &val)
+        }
+
+        var volAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if !AudioObjectHasProperty(dev, &volAddr) {
+            volAddr.mSelector = kAudioDevicePropertyVolumeScalar
+        }
+        var volSettable: DarwinBoolean = false
+        if AudioObjectHasProperty(dev, &volAddr),
+           AudioObjectIsPropertySettable(dev, &volAddr, &volSettable) == noErr,
+           volSettable.boolValue {
+            var vsz = UInt32(MemoryLayout<Float32>.size)
+            if muted {
+                var curVol: Float32 = 0.85
+                if AudioObjectGetPropertyData(dev, &volAddr, 0, nil, &vsz, &curVol) == noErr, curVol >= 0.05 {
+                    savePreMuteGain(curVol, for: dev)
+                }
+                var zero: Float32 = 0.0
+                AudioObjectSetPropertyData(dev, &volAddr, 0, nil, vsz, &zero)
+            } else {
+                var restore = restoredAudibleGain(for: dev)
+                AudioObjectSetPropertyData(dev, &volAddr, 0, nil, vsz, &restore)
+            }
+        }
+
+        // Also clear per-channel mute/scalar on multi-channel USB/Thunderbolt interfaces when unmuting
+        if !muted {
+            var chMute = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: 1
+            )
+            for ch: UInt32 in [1, 2] {
+                chMute.mElement = ch
+                var settable: DarwinBoolean = false
+                if AudioObjectHasProperty(dev, &chMute),
+                   AudioObjectIsPropertySettable(dev, &chMute, &settable) == noErr,
+                   settable.boolValue {
+                    var zero: UInt32 = 0
+                    AudioObjectSetPropertyData(dev, &chMute, 0, nil, UInt32(MemoryLayout<UInt32>.size), &zero)
+                }
+            }
+        }
+
+        if muted {
+            // Verify readback: if a virtual/stubborn driver ignored our mute write, stop trying to enforce it!
+            if !isDeviceInputStrictlyMuted(dev) {
+                unmutableInputDeviceIDs.insert(dev)
+            }
+        } else {
+            unmutableInputDeviceIDs.remove(dev)
         }
     }
 

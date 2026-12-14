@@ -24,6 +24,7 @@ final class NumericTextRoller {
     private final class FontGlyphCache {
         let ctFont: CTFont
         let descent: CGFloat
+        let capHeight: CGFloat
         let lineHeight: CGFloat
         var entries: [UInt16: GlyphInfo] = [:]
         var multiFallbackWidths: [Character: CGFloat] = [:]
@@ -34,6 +35,7 @@ final class NumericTextRoller {
             let desc = CTFontGetDescent(ctFont)
             let lead = CTFontGetLeading(ctFont)
             self.descent = desc + lead * 0.5
+            self.capHeight = CTFontGetCapHeight(ctFont)
             self.lineHeight = ceil(asc + desc + lead)
         }
 
@@ -147,6 +149,27 @@ final class NumericTextRoller {
             slots[key]?.cachedOldChars = []
         }
         return rects
+    }
+
+    /// Exact horizontal width matching `drawStatic` glyph advances (zero mismatch when centering pills & buttons).
+    func measureStaticWidth(_ text: String, font: NSFont) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let cache = glyphCache(for: font)
+        var x: CGFloat = 0
+        for ch in text {
+            if let g = cache.info(for: ch) {
+                x += g.advance
+            } else {
+                x += cache.fallbackWidth(for: ch, font: font)
+            }
+        }
+        return x
+    }
+
+    /// Returns the `y` coordinate to pass to `drawStatic` so uppercase/cap glyphs sit optically centered on `midY`.
+    func opticalTextY(for font: NSFont, centeredAt midY: CGFloat) -> CGFloat {
+        let cache = glyphCache(for: font)
+        return midY - cache.descent - cache.capHeight * 0.5
     }
 
     /// Ultra-fast zero-allocation direct CoreText `CTFontDrawGlyphs` renderer for static labels & readouts

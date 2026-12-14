@@ -49,6 +49,14 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         cockpitView.updateAgentState(state)
     }
 
+    func updateMicStatus(isInUse: Bool, isMuted: Bool) {
+        cockpitView.updateMicStatus(isInUse: isInUse, isMuted: isMuted)
+    }
+
+    func triggerMicRequestFlash(appName: String) {
+        cockpitView.triggerMicRequestFlash(appName: appName)
+    }
+
     func setMascotAnimationAllowed(_ allowed: Bool) {
         cockpitView.setMascotAnimationAllowed(allowed)
     }

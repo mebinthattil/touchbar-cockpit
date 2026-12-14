@@ -74,6 +74,15 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 * **Terminal-Aware Agent Alerts** — Full-width 3.2s warm amber breathing glow when Antigravity, Claude Code, or Codex finishes its turn. Persists a **`✦ <AGENT> WAITING`** badge in the thermal slot **only when you're outside your terminal** (clears automatically when switching back to Ghostty, kitty, iTerm2, Warp, or Terminal).
 * **Long-Command / Build Flashes** — Source `Scripts/shell-cmd-hook.zsh` in `~/.zshrc` for zero-polling zsh notifications: any non-interactive command taking `≥ 10s` flashes full-width emerald (`✓ SWIFT BUILD DONE · 18s`) or coral (`✕ PYTEST FAILED · 12s`) for 3 seconds (tap to dismiss).
 
+### On-Call One-Tap OS-Wide Mic Mute (Opt-In)
+<img src="docs/screenshots/flash-mic-request.png" alt="Full-Width Mic Requested While OS Muted Alert with 1-Tap Unmute" width="100%" />
+<img src="docs/screenshots/cockpit-mic-muted.png" alt="Far-Right On-Call OS Mic Muted Pill" width="100%" />
+<img src="docs/screenshots/cockpit-mic-live.png" alt="Far-Right On-Call OS Mic Live Pill" width="100%" />
+
+* **Zero Idle Cost &amp; Unmuted by Default** — Both **Mute Microphone (OS-Wide)** and **Keep Mic Muted When Idle** are **off (unmuted) by default** so fresh installs never surprise you. Enable either anytime from the Menu Bar.
+* **Event-Driven On-Call Pill** — Only appears on the far right (`LIVE` / `MUTED`) while an app is actively using a microphone. Tap once to hard-mute or unmute every real input device across macOS (hardware mute + input gain with saved per-device gain restoration and readback verification).
+* **Mic-Request Alert Flash** — When an app opens your microphone while OS mute is active, TouchBarCockpit keeps WebRTC/HFP from silently unmuting you and flashes a full-width crimson **`<APP> WANTS MIC · OS MUTED`** banner with a 1-tap emerald **`UNMUTE`** button on the right. Cleanly restores all microphones if the app quits.
+
 ---
 
 ## Controls Cheat Sheet
@@ -91,8 +100,9 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 | **Swipe / Hold lyrics (Media)** | Swipe = jump prev/next line; Hold 0.4s + slide = live sync nudge (`±0.1s`) |
 | **Tap AirPods slot (Home)** | Morph open persistent AirPods Pro 2 Control Center (Off/Trans/Adaptive/ANC) |
 | **Tap any telemetry panel** | 60 FPS hero-morph into live expanded Inspector (CPU/RAM/Thermal/Agent/Power/Net) |
+| **Tap `LIVE` / `MUTED` (On-Call)** | Toggle OS-wide microphone mute across all real input devices |
 | **Single-tap `Fn`** | Pause cockpit &amp; restore macOS's native Touch Bar (tap `Fn` again to resume) |
-| **Menu bar Touch Bar icon** | Live summary, Keep Awake (`IOPMAssertion`), Pause/Resume, Re-attach, Quit |
+| **Menu bar Touch Bar icon** | Live summary, OS Mic Mute &amp; Idle Auto-Mute (opt-in), Keep Awake, Pause/Resume, Re-attach, Quit |
 
 ---
 

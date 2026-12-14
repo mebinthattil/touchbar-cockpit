@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var summaryMenuItem: NSMenuItem!
     private var accessibilityMenuItem: NSMenuItem!
+    private var micMuteMenuItem: NSMenuItem!
+    private var autoMuteMicMenuItem: NSMenuItem!
     private var keepAwakeMenuItem: NSMenuItem!
     private var pauseMenuItem: NSMenuItem!
 
@@ -93,6 +95,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AudioController.shared.onAirPodsStatusChanged = { [weak self] name, battery in
             self?.touchBarController.cockpitView.updateConnectedAirPods(name: name, battery: battery)
         }
+        AudioController.shared.onMicStatusChanged = { [weak self] isInUse, isMuted in
+            guard let self = self else { return }
+            self.touchBarController.updateMicStatus(isInUse: isInUse, isMuted: isMuted)
+            self.micMuteMenuItem?.state = isMuted ? .on : .off
+        }
+        AudioController.shared.onMicRequestedWhileMuted = { [weak self] appName in
+            guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
+            self.touchBarController.triggerMicRequestFlash(appName: appName)
+        }
         AudioController.shared.startDeviceObservers()
 
         // Initial sample + present Touch Bar
@@ -125,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let m = globalKeyMonitor { NSEvent.removeMonitor(m) }
         DistributedNotificationCenter.default().removeObserver(self)
         remoteAlertServer.stop()
+        AudioController.shared.restoreMicrophonesOnTerminationSync()
         KeepAwakeManager.shared.disable()
         touchBarController.dismiss()
     }
@@ -414,6 +426,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         touchBarController.cockpitView.onToggleKeepAwake = { [weak self] in
             self?.toggleKeepAwake()
         }
+        touchBarController.cockpitView.onToggleMicMute = { [weak self] in
+            self?.toggleMicMute()
+        }
+        touchBarController.cockpitView.onUnmuteMic = { [weak self] in
+            AudioController.shared.setSystemMicMuted(false)
+            self?.micMuteMenuItem?.state = .off
+        }
         touchBarController.cockpitView.onFocusTerminal = {
             Self.focusRunningTerminal()
         }
@@ -503,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard !isPaused else { return }
         AudioController.shared.setPollingSuspended(false)
+        AudioController.shared.reconcileMicStateAfterWake()
         touchBarController.setMascotAnimationAllowed(true)
         agentMonitor.poll(forceStats: true, inspectorOpen: touchBarController.cockpitView.isAgentInspectorOpen)
         // Re-present slightly after wake so TouchBarServer is ready
@@ -536,6 +556,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         accessibilityMenuItem.target = self
         menu.addItem(accessibilityMenuItem)
         updateAccessibilityMenuItem()
+
+        micMuteMenuItem = NSMenuItem(title: "Mute Microphone (OS-Wide)", action: #selector(toggleMicMute), keyEquivalent: "")
+        micMuteMenuItem.target = self
+        micMuteMenuItem.state = AudioController.shared.isSystemMicMuted ? .on : .off
+        menu.addItem(micMuteMenuItem)
+
+        autoMuteMicMenuItem = NSMenuItem(title: "Keep Mic Muted When Idle", action: #selector(toggleAutoMuteMic), keyEquivalent: "")
+        autoMuteMicMenuItem.target = self
+        autoMuteMicMenuItem.state = AudioController.shared.autoMuteMicWhenIdle ? .on : .off
+        menu.addItem(autoMuteMicMenuItem)
 
         keepAwakeMenuItem = NSMenuItem(title: "Keep Awake", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwakeMenuItem.target = self
@@ -639,6 +669,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             format: "CPU %.0f%% · RAM %.1fG · %@ · %@",
             metrics.cpuTotal, metrics.memUsedGB, tempStr, pwrStr
         )
+        micMuteMenuItem.state = AudioController.shared.isSystemMicMuted ? .on : .off
+        autoMuteMicMenuItem.state = AudioController.shared.autoMuteMicWhenIdle ? .on : .off
         keepAwakeMenuItem.state = KeepAwakeManager.shared.isActive ? .on : .off
         updateAccessibilityMenuItem()
     }
@@ -659,6 +691,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func toggleMicMute() {
+        let muted = AudioController.shared.toggleSystemMicMute()
+        micMuteMenuItem?.state = muted ? .on : .off
+    }
+
+    @objc private func toggleAutoMuteMic() {
+        let next = !AudioController.shared.autoMuteMicWhenIdle
+        AudioController.shared.setAutoMuteMicWhenIdle(next)
+        autoMuteMicMenuItem?.state = next ? .on : .off
+        micMuteMenuItem?.state = AudioController.shared.isSystemMicMuted ? .on : .off
     }
 
     @objc private func toggleKeepAwake() {

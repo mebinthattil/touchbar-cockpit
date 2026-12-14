@@ -28,6 +28,7 @@ final class CockpitView: NSView {
         case media
         case agentFlash(agent: String, startTime: CFAbsoluteTime)
         case commandFlash(ok: Bool, command: String, duration: String, startTime: CFAbsoluteTime)
+        case micRequestFlash(appName: String, startTime: CFAbsoluteTime)
     }
 
     private enum SliderKind {
@@ -147,6 +148,10 @@ final class CockpitView: NSView {
     private var airpodsInspectorStartTime: CFAbsoluteTime = 0
     private var airpodsPressedMode: AirPodsListeningMode? = nil
     private var airpodsClosePressed: Bool = false
+
+    // Event-driven OS-Wide Microphone Mute Button (shown ONLY when a call/app is actively using a mic)
+    private var isMicInUse: Bool = false
+    private var isSystemMicMuted: Bool = false
 
     // 60 FPS Rotating AirPods Pro 2 Sprite Sheet (pre-decoded native BGRA bitmap; loaded while AirPods connected or toast/inspector active, released on disconnect = 0 idle RAM)
     private var airpodsSpriteSheet: CGImage? = nil
@@ -352,6 +357,8 @@ final class CockpitView: NSView {
 
     // Callbacks
     var onToggleKeepAwake: (() -> Void)?
+    var onToggleMicMute: (() -> Void)?
+    var onUnmuteMic: (() -> Void)?
 
     // MARK: - Init
     override init(frame frameRect: NSRect) {
@@ -781,6 +788,26 @@ final class CockpitView: NSView {
         } else {
             homeAirPodsCaseLayer.isHidden = true
             homeAirPodsCaseLayer.removeAnimation(forKey: "spin")
+        }
+    }
+
+    func updateMicStatus(isInUse: Bool, isMuted: Bool) {
+        let layoutChanged = (self.isMicInUse != isInUse)
+        let muteChanged = (self.isSystemMicMuted != isMuted)
+        guard layoutChanged || muteChanged else { return }
+        self.isMicInUse = isInUse
+        self.isSystemMicMuted = isMuted
+        if layoutChanged {
+            updateHomeAirPodsSpinLayers()
+        }
+        if case .none = activeHUD {
+            if layoutChanged {
+                needsDisplay = true
+            } else {
+                setNeedsDisplay(panelRects(for: bounds).mic)
+            }
+        } else if case .micRequestFlash = activeHUD, (!isInUse || !isMuted) {
+            dismissActiveHUD()
         }
     }
 
@@ -1266,6 +1293,64 @@ final class CockpitView: NSView {
         }
     }
 
+    /// Flashes the full Touch Bar crimson/coral for 3.2s when an app opens the microphone while OS mic is muted,
+    /// offering an immediate right-edge UNMUTE pill before settling to the persistent far-right MUTED button.
+    func triggerMicRequestFlash(appName: String) {
+        if case .volumeSlide = gestureMode { return }
+        if case .brightnessSlide = gestureMode { return }
+        if case .keyboardBrightnessSlide = gestureMode { return }
+        if case .mediaScrubbing = gestureMode { return }
+        if case .mediaMetaSwipe = gestureMode { return }
+        if case .mediaLyricsInteract = gestureMode { return }
+
+        let wasMediaPinned = (isMediaOverlayPinned && {
+            if case .media = activeHUD { return true }
+            return false
+        }())
+
+        hudDismissTimer?.invalidate()
+        cancelHUDTransition()
+        mediaTickTimer?.invalidate()
+        mediaTickTimer = nil
+        mediaTickInterval = 0
+        lyricTransitionTimer?.invalidate()
+        lyricTransitionTimer = nil
+        previousLyricText = nil
+        lyricTransitionStart = 0
+        flashAnimTimer?.invalidate()
+
+        let start = CFAbsoluteTimeGetCurrent()
+        activeHUD = .micRequestFlash(appName: appName, startTime: start)
+        configureMascotTimer()
+        needsDisplay = true
+
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            guard case .micRequestFlash(_, let t0) = self.activeHUD else {
+                self.flashAnimTimer?.invalidate()
+                self.flashAnimTimer = nil
+                return
+            }
+            let elapsed = CFAbsoluteTimeGetCurrent() - t0
+            if elapsed >= 3.5 {
+                self.flashAnimTimer?.invalidate()
+                self.flashAnimTimer = nil
+                if wasMediaPinned {
+                    self.activeHUD = .media
+                    self.isMediaOverlayPinned = true
+                    self.configureMediaTickTimer(force: true)
+                    self.needsDisplay = true
+                } else {
+                    self.dismissActiveHUD()
+                }
+            } else {
+                self.needsDisplay = true
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        flashAnimTimer = timer
+    }
+
     /// Gently glows the entire Touch Bar warm amber for a full 3.2s when a coding agent finishes its turn.
     /// Only persists the amber "Agent Waiting" pill in the M2 Temp slot when `persistBanner == true` (i.e. user is outside the terminal).
     func triggerAgentFlash(agent: String, persistBanner: Bool = true) {
@@ -1314,7 +1399,7 @@ final class CockpitView: NSView {
                 return
             }
             let elapsed = CFAbsoluteTimeGetCurrent() - t0
-            if elapsed >= 3.2 {
+            if elapsed >= 3.5 {
                 self.flashAnimTimer?.invalidate()
                 self.flashAnimTimer = nil
                 if wasMediaPinned {
@@ -3251,6 +3336,14 @@ final class CockpitView: NSView {
             dismissActiveHUD()
             return
         }
+        if case .micRequestFlash = activeHUD {
+            let unmuteHit = micRequestFlashUnmuteRect(in: bounds).insetBy(dx: -5.0, dy: -3.0)
+            if unmuteHit.contains(point) {
+                onUnmuteMic?()
+            }
+            dismissActiveHUD()
+            return
+        }
 
         let rects = panelRects(for: bounds)
         if rects.cpu.contains(point) {
@@ -3284,6 +3377,8 @@ final class CockpitView: NSView {
             openInspector(.network)
         } else if rects.clock.contains(point) {
             openMediaOverlay(togglePlayback: false, pinned: true)
+        } else if rects.mic.width > 0 && rects.mic.contains(point) {
+            onToggleMicMute?()
         }
     }
 
@@ -3295,11 +3390,15 @@ final class CockpitView: NSView {
         let power: NSRect
         let network: NSRect
         let clock: NSRect
+        let mic: NSRect
     }
 
     private func panelRects(for rect: NSRect) -> PanelRects {
-        let w = rect.width
+        let totalW = rect.width
         let h = rect.height
+        // Reserve a crisp 78pt eyes-free OS Mic Mute button on the far right ONLY while on a call (mic active)
+        let micW: CGFloat = isMicInUse ? 78.0 : 0.0
+        let w = max(1, totalW - micW)
         // Zero-allocation direct geometry (rebalanced weights: textless harness logo gives space to Network + AirPods!)
         let w0 = floor(w * 0.222)
         let w1 = floor(w * 0.158)
@@ -3311,13 +3410,16 @@ final class CockpitView: NSView {
         let x3 = x2 + w2
         let x4 = x3 + w3
         let x5 = x4 + w4
+        let clockW = w - x5
+        let micRect = micW > 0 ? NSRect(x: w, y: 0, width: micW, height: h) : .zero
         return PanelRects(
             cpu: NSRect(x: 0, y: 0, width: w0, height: h),
             ram: NSRect(x: x1, y: 0, width: w1, height: h),
             thermal: NSRect(x: x2, y: 0, width: w2, height: h),
             power: NSRect(x: x3, y: 0, width: w3, height: h),
             network: NSRect(x: x4, y: 0, width: w4, height: h),
-            clock: NSRect(x: x5, y: 0, width: w - x5, height: h)
+            clock: NSRect(x: x5, y: 0, width: clockW, height: h),
+            mic: micRect
         )
     }
 
@@ -3401,6 +3503,11 @@ final class CockpitView: NSView {
             drawCommandCompletionFlash(ctx: ctx, ok: ok, command: command, duration: duration, elapsed: CFAbsoluteTimeGetCurrent() - startTime)
             return
 
+        case .micRequestFlash(let appName, let startTime):
+            let now = previewTimeOverride ?? CFAbsoluteTimeGetCurrent()
+            drawMicRequestFlash(ctx: ctx, appName: appName, elapsed: now - startTime)
+            return
+
         case .none:
             break
         }
@@ -3426,6 +3533,9 @@ final class CockpitView: NSView {
         if regionNeedsDraw(rects.clock, dirtyRect: dirtyRect) {
             drawClockPanel(ctx: ctx, rect: rects.clock)
         }
+        if rects.mic.width > 0 && regionNeedsDraw(rects.mic, dirtyRect: dirtyRect) {
+            drawMicMuteButton(ctx: ctx, rect: rects.mic)
+        }
 
         // Draw any 1pt section divider whose strip intersects the dirty region so partial-rect
         // updates (e.g. 20 FPS waveform in Clock slot or 15 FPS Clawd mascot) never erase adjacent dividers!
@@ -3433,6 +3543,9 @@ final class CockpitView: NSView {
             if regionNeedsDraw(NSRect(x: divX, y: 0, width: 1, height: bounds.height), dirtyRect: dirtyRect) {
                 drawDivider(ctx: ctx, x: divX, height: bounds.height)
             }
+        }
+        if rects.mic.width > 0 && regionNeedsDraw(NSRect(x: rects.clock.maxX, y: 0, width: 1, height: bounds.height), dirtyRect: dirtyRect) {
+            drawDivider(ctx: ctx, x: rects.clock.maxX, height: bounds.height)
         }
     }
 
@@ -4201,6 +4314,67 @@ final class CockpitView: NSView {
             ctx.fillEllipse(in: CGRect(x: rect.maxX - 9, y: rect.maxY - 8, width: 4, height: 4))
         }
         ctx.restoreGState()
+    }
+
+    // MARK: - On-Call One-Tap Entire-OS Mic Mute Pill (Far-Right Edge, Zero Idle Cost)
+    private func drawMicMuteButton(ctx: CGContext, rect: NSRect) {
+        let pillRect = CGRect(
+            x: rect.minX + 4.0,
+            y: 3.0,
+            width: max(24.0, rect.width - 7.0),
+            height: rect.height - 6.0
+        )
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 7.0, cornerHeight: 7.0, transform: nil)
+
+        let muted = isSystemMicMuted
+        // Muted = unmistakable Apple crimson; Live = native macOS orange mic-active indicator
+        let accent = muted
+            ? NSColor(calibratedRed: 1.00, green: 0.30, blue: 0.28, alpha: 1.0)
+            : NSColor(calibratedRed: 1.00, green: 0.60, blue: 0.16, alpha: 1.0)
+        let topFill = accent.withAlphaComponent(muted ? 0.34 : 0.25).cgColor
+        let botFill = accent.withAlphaComponent(muted ? 0.19 : 0.13).cgColor
+
+        ctx.saveGState()
+        ctx.addPath(pillPath)
+        ctx.clip()
+        if let grad = CGGradient(colorsSpace: Self.rgbColorSpace, colors: [botFill, topFill] as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: pillRect.midX, y: pillRect.minY),
+                end: CGPoint(x: pillRect.midX, y: pillRect.maxY),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setStrokeColor(accent.withAlphaComponent(muted ? 0.88 : 0.78).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addPath(pillPath)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let symbolName = muted ? "mic.slash.fill" : "mic.fill"
+        let label = muted ? "MUTED" : "LIVE"
+        let textColor = muted
+            ? NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.87, alpha: 1.0)
+            : NSColor(calibratedRed: 1.0, green: 0.92, blue: 0.78, alpha: 1.0)
+
+        let labelSize: CGFloat = 8.5
+        let labelW = measureTextWidth(label, size: labelSize, weight: .bold)
+        let sym = cachedTintedSymbol(symbolName, pointSize: 10.0, color: accent)
+        let symW = sym?.size.width ?? 0
+        let gap: CGFloat = sym != nil ? 4.5 : 0
+        let contentW = symW + gap + labelW
+        let startX = floor(pillRect.midX - contentW / 2.0)
+
+        if let sym = sym {
+            let sz = sym.size
+            let sy = pillRect.midY - sz.height / 2.0
+            sym.draw(in: NSRect(x: startX, y: sy, width: sz.width, height: sz.height))
+        }
+        let textY = opticalTextY(size: labelSize, weight: .bold, centeredAt: pillRect.midY)
+        drawText(label, at: NSPoint(x: startX + symW + gap, y: textY), size: labelSize, weight: .bold, color: textColor)
     }
 
     private func sliderDismissRect(for rect: NSRect) -> NSRect {
@@ -5498,6 +5672,219 @@ final class CockpitView: NSView {
         drawTextCentered(label, centerX: bounds.midX, y: 8.5, size: 10, weight: .bold, color: textColor)
     }
 
+    private func micRequestFlashUnmuteRect(in rect: NSRect) -> CGRect {
+        let btnW: CGFloat = 96.0
+        return CGRect(x: rect.maxX - btnW - 4.0, y: 3.0, width: btnW, height: rect.height - 6.0)
+    }
+
+    // MARK: - Full-Width Mic-Requested-While-Muted OLED Alert (With Right-Edge 1-Tap UNMUTE Pill)
+    private func drawMicRequestFlash(ctx: CGContext, appName: String, elapsed: TimeInterval) {
+        let totalDuration: Double = 3.5
+        let t = min(totalDuration, max(0, elapsed))
+
+        // Smooth Apple cubic ease-in / ease-out envelope
+        let env: CGFloat
+        if t < 0.24 {
+            let u = t / 0.24
+            env = CGFloat(1.0 - pow(1.0 - u, 3.0))
+        } else if t > totalDuration - 0.42 {
+            let u = max(0.0, (totalDuration - t) / 0.42)
+            env = CGFloat(u * u * (3.0 - 2.0 * u))
+        } else {
+            env = 1.0
+        }
+        let pulse = CGFloat(0.84 + 0.16 * sin(.pi * 2.0 * max(0.0, t - 0.24) / 1.15 - .pi / 2.0))
+        let glow = env * pulse
+
+        let btnRect = micRequestFlashUnmuteRect(in: bounds)
+        let alertAreaW = max(180.0, btnRect.minX - 10.0)
+        let alertCenterX = alertAreaW * 0.5
+
+        // 1. Rich OLED dark-crimson ambient glow (deep edges, luminous crimson heart centered behind capsule)
+        let edgeBg = NSColor(calibratedRed: 0.26, green: 0.03, blue: 0.05, alpha: 0.94 * glow).cgColor
+        let midBg  = NSColor(calibratedRed: 0.62, green: 0.09, blue: 0.11, alpha: 0.96 * glow).cgColor
+        let peakBg = NSColor(calibratedRed: 0.84, green: 0.16, blue: 0.16, alpha: 0.96 * glow).cgColor
+        ctx.saveGState()
+        if let grad = CGGradient(
+            colorsSpace: Self.rgbColorSpace,
+            colors: [edgeBg, midBg, peakBg, midBg, edgeBg] as CFArray,
+            locations: [0.0, 0.26, 0.46, 0.72, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                grad,
+                start: CGPoint(x: bounds.minX, y: bounds.midY),
+                end: CGPoint(x: bounds.maxX, y: bounds.midY),
+                options: []
+            )
+        }
+        // Subtle 1pt crimson specular top shimmer fading cleanly to 0 before the right-edge UNMUTE button
+        let clearCoral = NSColor(calibratedRed: 1.0, green: 0.48, blue: 0.46, alpha: 0.0).cgColor
+        let brightCoral = NSColor(calibratedRed: 1.0, green: 0.56, blue: 0.52, alpha: 0.72 * glow).cgColor
+        if let topGrad = CGGradient(
+            colorsSpace: Self.rgbColorSpace,
+            colors: [clearCoral, brightCoral, clearCoral] as CFArray,
+            locations: [0.0, 0.45, 1.0]
+        ) {
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: 0, y: bounds.height - 1.0, width: max(1.0, btnRect.minX - 8.0), height: 1.0))
+            ctx.drawLinearGradient(
+                topGrad,
+                start: CGPoint(x: 0, y: bounds.height - 0.5),
+                end: CGPoint(x: max(1.0, btnRect.minX - 8.0), y: bounds.height - 0.5),
+                options: []
+            )
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+
+        // 2. Centered Dark-Glass OLED Alert Capsule (guaranteed balanced padding & automatic ellipsis for long names)
+        let titleSize: CGFloat = 9.5
+        let badgeSize: CGFloat = 8.5
+        let suffixMain = " WANTS MIC"
+        let badgeText = "OS MUTED"
+
+        let micSymColor = NSColor(calibratedRed: 1.0, green: 0.44, blue: 0.40, alpha: 1.0)
+        let micSym = cachedTintedSymbol("mic.slash.fill", pointSize: 10.5, color: micSymColor)
+        let symW = micSym?.size.width ?? 0
+        let symGap: CGFloat = micSym != nil ? 6.5 : 0
+        let badgeGap: CGFloat = 8.5
+        let badgePadX: CGFloat = 6.5
+        let badgeTextW = measureTextWidth(badgeText, size: badgeSize, weight: .bold)
+        let badgeW = ceil(badgeTextW) + badgePadX * 2.0
+        let capsulePadX: CGFloat = 14.0
+        let maxCapsuleW = max(180.0, alertAreaW - 24.0)
+        let maxMainTextW = max(80.0, maxCapsuleW - capsulePadX * 2.0 - symW - symGap - badgeGap - badgeW)
+
+        let rawApp = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var appPart = (rawApp.isEmpty ? "APP" : rawApp).uppercased()
+        var mainText = appPart + suffixMain
+        var mainW = measureTextWidth(mainText, size: titleSize, weight: .bold)
+        if mainW > maxMainTextW {
+            while appPart.count > 3 {
+                appPart.removeLast()
+                mainText = appPart + "…" + suffixMain
+                mainW = measureTextWidth(mainText, size: titleSize, weight: .bold)
+                if mainW <= maxMainTextW { break }
+            }
+        }
+
+        let contentW = symW + symGap + mainW + badgeGap + badgeW
+        let pillW = min(maxCapsuleW, ceil(contentW) + capsulePadX * 2.0)
+        let pillRect = CGRect(
+            x: floor(alertCenterX - pillW * 0.5),
+            y: 3.5,
+            width: pillW,
+            height: bounds.height - 7.0
+        )
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: pillRect.height * 0.5, cornerHeight: pillRect.height * 0.5, transform: nil)
+
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(calibratedRed: 0.05, green: 0.02, blue: 0.02, alpha: 0.80 * env).cgColor)
+        ctx.addPath(pillPath)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.54, blue: 0.50, alpha: 0.34 * env).cgColor)
+        ctx.setLineWidth(0.85)
+        ctx.addPath(pillPath)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let startX = floor(pillRect.midX - contentW * 0.5)
+        if let sym = micSym {
+            let sz = sym.size
+            sym.draw(
+                in: NSRect(x: startX, y: pillRect.midY - sz.height * 0.5, width: sz.width, height: sz.height),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: env
+            )
+        }
+        let mainY = opticalTextY(size: titleSize, weight: .bold, centeredAt: pillRect.midY)
+        drawText(
+            mainText,
+            at: NSPoint(x: startX + symW + symGap, y: mainY),
+            size: titleSize,
+            weight: .bold,
+            color: NSColor(calibratedRed: 1.0, green: 0.94, blue: 0.93, alpha: env)
+        )
+
+        // Crisp inner "OS MUTED" status chip inside the capsule
+        let badgeRect = CGRect(
+            x: startX + symW + symGap + mainW + badgeGap,
+            y: pillRect.midY - 7.5,
+            width: badgeW,
+            height: 15.0
+        )
+        let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 7.5, cornerHeight: 7.5, transform: nil)
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.28, blue: 0.26, alpha: 0.26 * env).cgColor)
+        ctx.addPath(badgePath)
+        ctx.fillPath()
+        ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.44, blue: 0.40, alpha: 0.62 * env).cgColor)
+        ctx.setLineWidth(0.75)
+        ctx.addPath(badgePath)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let badgeY = opticalTextY(size: badgeSize, weight: .bold, centeredAt: badgeRect.midY)
+        drawText(
+            badgeText,
+            at: NSPoint(x: floor(badgeRect.midX - badgeTextW * 0.5), y: badgeY),
+            size: badgeSize,
+            weight: .bold,
+            color: NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.75, alpha: env)
+        )
+
+        // 3. Tactile Right-Edge Emerald UNMUTE Button (same far-right corner as persistent MUTED pill!)
+        let btnPath = CGPath(roundedRect: btnRect, cornerWidth: 7.5, cornerHeight: 7.5, transform: nil)
+        let emerald = NSColor(calibratedRed: 0.20, green: 0.90, blue: 0.56, alpha: 1.0)
+        ctx.saveGState()
+        ctx.addPath(btnPath)
+        ctx.clip()
+        let btnBot = NSColor(calibratedRed: 0.03, green: 0.14, blue: 0.08, alpha: 0.94 * env).cgColor
+        let btnTop = NSColor(calibratedRed: 0.08, green: 0.28, blue: 0.17, alpha: 0.96 * env).cgColor
+        if let btnGrad = CGGradient(colorsSpace: Self.rgbColorSpace, colors: [btnBot, btnTop] as CFArray, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                btnGrad,
+                start: CGPoint(x: btnRect.midX, y: btnRect.minY),
+                end: CGPoint(x: btnRect.midX, y: btnRect.maxY),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setStrokeColor(emerald.withAlphaComponent(0.92 * env).cgColor)
+        ctx.setLineWidth(1.15)
+        ctx.addPath(btnPath)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let unmuteSize: CGFloat = 9.0
+        let unmuteSym = cachedTintedSymbol("mic.fill", pointSize: 10.5, color: emerald)
+        let unmuteW = measureTextWidth("UNMUTE", size: unmuteSize, weight: .bold)
+        let uSymW = unmuteSym?.size.width ?? 0
+        let uGap: CGFloat = unmuteSym != nil ? 5.0 : 0
+        let uContentW = uSymW + uGap + unmuteW
+        let uStart = floor(btnRect.midX - uContentW * 0.5)
+        if let uSym = unmuteSym {
+            let sz = uSym.size
+            uSym.draw(
+                in: NSRect(x: uStart, y: btnRect.midY - sz.height * 0.5, width: sz.width, height: sz.height),
+                from: .zero,
+                operation: .sourceOver,
+                fraction: env
+            )
+        }
+        let uY = opticalTextY(size: unmuteSize, weight: .bold, centeredAt: btnRect.midY)
+        drawText(
+            "UNMUTE",
+            at: NSPoint(x: uStart + uSymW + uGap, y: uY),
+            size: unmuteSize,
+            weight: .bold,
+            color: NSColor(calibratedRed: 0.86, green: 1.0, blue: 0.92, alpha: env)
+        )
+    }
+
     // MARK: - 60 FPS Rotating AirPods Pro 2 Battery Toast (iOS-Style Dynamic Island OLED Card)
     private func airPodsToastCardRect(name: String, battery: BluetoothBatteryInfo?) -> CGRect {
         let nameW = measureTextWidth(String(name.prefix(24)), size: 10.5, weight: .semibold)
@@ -6595,12 +6982,18 @@ final class CockpitView: NSView {
         let key = "\(text)|\(size)|\(weight.rawValue)"
         if let hit = textWidthCache[key] { return hit }
         let font = Self.cachedFont(size: size, weight: weight, mono: false)
-        let w = (text as NSString).size(withAttributes: [.font: font]).width
+        // Use exact CoreText glyph advance width matching `drawText` / `numericRoller.drawStatic` (zero centering drift!)
+        let w = numericRoller.measureStaticWidth(text, font: font)
         if textWidthCache.count >= 128 {
             textWidthCache.removeAll(keepingCapacity: true)
         }
         textWidthCache[key] = w
         return w
+    }
+
+    private func opticalTextY(size: CGFloat, weight: NSFont.Weight, centeredAt midY: CGFloat, mono: Bool = false) -> CGFloat {
+        let font = Self.cachedFont(size: size, weight: weight, mono: mono)
+        return numericRoller.opticalTextY(for: font, centeredAt: midY)
     }
 
     /// Spotify / iOS-style marquee text: displays stationary for `pauseDuration`, then smoothly scrolls
@@ -7141,6 +7534,26 @@ final class CockpitView: NSView {
         )
         saveFramed("toast-airpods.png")
         view.airpodsSpriteSheet = nil
+
+        view.activeHUD = .none
+        view.isMicInUse = true
+        view.isSystemMicMuted = false
+        saveFramed("cockpit-mic-live.png")
+        view.isSystemMicMuted = true
+        saveFramed("cockpit-mic-muted.png")
+        // Worst-case crowded home view: AirPods connected + Active Mic Muted simultaneously
+        view.connectedAirPodsName = "AirPods Pro"
+        view.connectedAirPodsBattery = BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "93%", right: "94%", caseLevel: "96%", main: nil)
+        saveFramed("cockpit-mic-airpods-muted.png")
+        view.connectedAirPodsName = nil
+        view.connectedAirPodsBattery = nil
+        view.activeHUD = .micRequestFlash(appName: "Zen Browser", startTime: CFAbsoluteTimeGetCurrent() - 1.0)
+        saveFramed("flash-mic-request.png")
+        view.activeHUD = .micRequestFlash(appName: "Microsoft Teams (Work or School)", startTime: CFAbsoluteTimeGetCurrent() - 1.0)
+        saveFramed("flash-mic-request-long.png")
+        view.activeHUD = .none
+        view.isMicInUse = false
+        view.isSystemMicMuted = false
 
         // 6. Expanded Live Telemetry Inspectors
         view.topCPUProcesses = [("swift-frontend", 64.2), ("WindowServer", 18.4), ("ghostty", 7.1)]
