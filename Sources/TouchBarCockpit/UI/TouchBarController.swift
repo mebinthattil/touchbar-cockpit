@@ -53,6 +53,10 @@ final class TouchBarController: NSObject, NSTouchBarDelegate {
         cockpitView.updateMicStatus(isInUse: isInUse, isMuted: isMuted)
     }
 
+    func updateFanControlState(_ state: FanControlSnapshot) {
+        cockpitView.updateFanControlState(state)
+    }
+
     func triggerMicRequestFlash(appName: String) {
         cockpitView.triggerMicRequestFlash(appName: appName)
     }

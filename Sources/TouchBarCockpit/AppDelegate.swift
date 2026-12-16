@@ -37,6 +37,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var accessibilityMenuItem: NSMenuItem!
     private var micMuteMenuItem: NSMenuItem!
     private var autoMuteMicMenuItem: NSMenuItem!
+    private var fanControlMenuItem: NSMenuItem!
+    private var uninstallFanHelperMenuItem: NSMenuItem!
     private var keepAwakeMenuItem: NSMenuItem!
     private var pauseMenuItem: NSMenuItem!
 
@@ -106,6 +108,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         AudioController.shared.startDeviceObservers()
 
+        FanController.shared.onStateChanged = { [weak self] state in
+            guard let self = self else { return }
+            self.touchBarController.updateFanControlState(state)
+            self.fanControlMenuItem?.state = state.enabled ? .on : .off
+            self.uninstallFanHelperMenuItem?.isHidden = !state.helperInstalled
+        }
+        FanController.shared.onErrorToast = { [weak self] title, detail in
+            guard let self = self, !self.isPaused, !self.isScreenAsleep else { return }
+            self.touchBarController.cockpitView.showTransientToast(
+                title: title,
+                detail: detail,
+                accent: NSColor(calibratedRed: 1.0, green: 0.38, blue: 0.30, alpha: 1.0),
+                duration: 3.0
+            )
+        }
+        FanController.shared.refreshSnapshotAsync()
+
         // Initial sample + present Touch Bar
         sampleMetrics(includeSlowSensors: true)
         agentMonitor.poll(forceStats: true, inspectorOpen: false)
@@ -136,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let m = globalKeyMonitor { NSEvent.removeMonitor(m) }
         DistributedNotificationCenter.default().removeObserver(self)
         remoteAlertServer.stop()
+        FanController.shared.restoreAutoOnTerminationSync()
         AudioController.shared.restoreMicrophonesOnTerminationSync()
         KeepAwakeManager.shared.disable()
         touchBarController.dismiss()
@@ -442,6 +462,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         touchBarController.cockpitView.onCycleAgentHarness = { [weak self] in
             self?.agentMonitor.cycleActiveHarness()
         }
+        touchBarController.cockpitView.onRefreshFanState = {
+            FanController.shared.refreshSnapshotAsync()
+        }
+        touchBarController.cockpitView.onSetFanAuto = {
+            FanController.shared.setAuto()
+        }
+        touchBarController.cockpitView.onSetFanFullBlast = {
+            FanController.shared.setFullBlast()
+        }
+        touchBarController.cockpitView.onSetFanCustomRPM = { rpm, debounced in
+            FanController.shared.setCustomRPM(rpm, debounced: debounced)
+        }
     }
 
     private static func isTerminalApp(_ app: NSRunningApplication?) -> Bool {
@@ -567,6 +599,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         autoMuteMicMenuItem.state = AudioController.shared.autoMuteMicWhenIdle ? .on : .off
         menu.addItem(autoMuteMicMenuItem)
 
+        fanControlMenuItem = NSMenuItem(title: "Fan Control (SMC Helper)", action: #selector(toggleFanControl), keyEquivalent: "")
+        fanControlMenuItem.target = self
+        fanControlMenuItem.state = FanController.shared.isEnabled ? .on : .off
+        menu.addItem(fanControlMenuItem)
+
+        uninstallFanHelperMenuItem = NSMenuItem(title: "Uninstall Fan Helper…", action: #selector(uninstallFanHelper), keyEquivalent: "")
+        uninstallFanHelperMenuItem.target = self
+        uninstallFanHelperMenuItem.isHidden = !FanController.shared.isHelperInstalled
+        menu.addItem(uninstallFanHelperMenuItem)
+
         keepAwakeMenuItem = NSMenuItem(title: "Keep Awake", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwakeMenuItem.target = self
         menu.addItem(keepAwakeMenuItem)
@@ -671,6 +713,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         micMuteMenuItem.state = AudioController.shared.isSystemMicMuted ? .on : .off
         autoMuteMicMenuItem.state = AudioController.shared.autoMuteMicWhenIdle ? .on : .off
+        fanControlMenuItem.state = FanController.shared.isEnabled ? .on : .off
+        uninstallFanHelperMenuItem.isHidden = !FanController.shared.isHelperInstalled
         keepAwakeMenuItem.state = KeepAwakeManager.shared.isActive ? .on : .off
         updateAccessibilityMenuItem()
     }
@@ -703,6 +747,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AudioController.shared.setAutoMuteMicWhenIdle(next)
         autoMuteMicMenuItem?.state = next ? .on : .off
         micMuteMenuItem?.state = AudioController.shared.isSystemMicMuted ? .on : .off
+    }
+
+    @objc private func toggleFanControl() {
+        FanController.shared.toggleEnabledFromMenuBar()
+    }
+
+    @objc private func uninstallFanHelper() {
+        FanController.shared.uninstallHelperFromMenuBar()
     }
 
     @objc private func toggleKeepAwake() {

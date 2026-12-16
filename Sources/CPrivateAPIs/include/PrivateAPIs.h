@@ -62,6 +62,18 @@ typedef struct {
 
 TBFanInfo TBReadFanInfo(void);
 
+typedef struct {
+    BOOL available;
+    BOOL isManual;
+    double actualRPM;
+    double targetRPM;
+    double minRPM;
+    double maxRPM;
+} TBFanControlState;
+
+/// On-demand read of SMC fan mode (F0Md) and target RPM (F0Tg) for interactive Fan Control UI.
+TBFanControlState TBReadFanControlState(void);
+
 // MARK: - AppleSMC Real-Time 1Hz Power Telemetry (PSTR / PDTR / PPBR)
 typedef struct {
     BOOL hasSystemTotal;

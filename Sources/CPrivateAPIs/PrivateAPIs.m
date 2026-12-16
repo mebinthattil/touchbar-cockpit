@@ -652,6 +652,33 @@ TBFanInfo TBReadFanInfo(void) {
     return info;
 }
 
+TBFanControlState TBReadFanControlState(void) {
+    TBFanControlState st;
+    memset(&st, 0, sizeof(st));
+    TBFanInfo base = TBReadFanInfo();
+    st.available = base.available;
+    st.actualRPM = base.currentRPM;
+    st.minRPM = base.minRPM;
+    st.maxRPM = base.maxRPM;
+    if (!base.available) return st;
+
+    io_connect_t conn = TBSMCConnection();
+    if (conn == 0) return st;
+
+    SMCKeyData_t d;
+    if (TBSMCReadKey(conn, "F0Md", &d)) {
+        st.isManual = (TBSMCDecodeNumber(&d) >= 0.5);
+    } else if (TBSMCReadKey(conn, "FS! ", &d) && d.keyInfo.dataSize == 2) {
+        uint16_t mask = ((uint16_t)d.bytes[0] << 8) | d.bytes[1];
+        st.isManual = (mask & 1u) != 0;
+    }
+    if (TBSMCReadKey(conn, "F0Tg", &d)) {
+        double tg = TBSMCDecodeNumber(&d);
+        if (tg >= 0.0) st.targetRPM = tg;
+    }
+    return st;
+}
+
 TBSMCPowerInfo TBReadSMCPowerInfo(void) {
     TBSMCPowerInfo info;
     memset(&info, 0, sizeof(info));

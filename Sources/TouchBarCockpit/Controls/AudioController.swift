@@ -2,7 +2,17 @@ import AppKit
 import Foundation
 import CoreAudio
 import AudioToolbox
+import IOKit.ps
 import CPrivateAPIs
+
+@_silgen_name("IOPSCopyPowerSourcesByType")
+private func TBAudioCopyPowerSourcesByType(_ type: Int32) -> Unmanaged<CFTypeRef>?
+
+@_silgen_name("IOPSAccNotificationCreateRunLoopSource")
+private func TBAudioCreateAccessoryPSNotificationSource(
+    _ callback: @escaping @convention(c) (UnsafeMutableRawPointer?) -> Void,
+    _ context: UnsafeMutableRawPointer?
+) -> Unmanaged<CFRunLoopSource>?
 
 struct AudioOutputDevice: Equatable {
     let id: AudioDeviceID
@@ -37,20 +47,28 @@ struct AudioOutputDevice: Equatable {
     }
 }
 
-struct BluetoothBatteryInfo {
+struct BluetoothBatteryInfo: Equatable {
     let deviceName: String
     let left: String?
     let right: String?
     let caseLevel: String?
     let main: String?
+    var isLeftCharging: Bool = false
+    var isRightCharging: Bool = false
+    var isCaseCharging: Bool = false
+    var isMainCharging: Bool = false
+
+    var isAnyBudCharging: Bool {
+        isLeftCharging || isRightCharging || isMainCharging
+    }
 
     var formattedDetail: String {
         var parts: [String] = []
-        if let l = left { parts.append("L \(l)") }
-        if let r = right { parts.append("R \(r)") }
-        if let c = caseLevel { parts.append("Case \(c)") }
+        if let l = left { parts.append("L \(isLeftCharging ? "⚡" : "")\(l)") }
+        if let r = right { parts.append("R \(isRightCharging ? "⚡" : "")\(r)") }
+        if let c = caseLevel { parts.append("Case \(isCaseCharging ? "⚡" : "")\(c)") }
         if parts.isEmpty, let m = main {
-            parts.append("Battery \(m)")
+            parts.append("Battery \(isMainCharging ? "⚡" : "")\(m)")
         }
         return parts.joined(separator: " · ")
     }
@@ -126,6 +144,10 @@ final class AudioController {
     private var observedAirPodsDeviceID: AudioDeviceID = kAudioObjectUnknown
     private var observedAirPodsModeListener: AudioObjectPropertyListenerBlock?
     private var observedAirPodsEarListener: AudioObjectPropertyListenerBlock?
+    private var accessoryPSRunLoopSource: CFRunLoopSource?
+    private var pendingAccessoryPSRefresh: DispatchWorkItem?
+    private var lastEmittedAirPodsName: String?
+    private var lastEmittedAirPodsBattery: BluetoothBatteryInfo?
 
     // Event-driven OS-wide Microphone Activity & Mute State (dedicated queue, zero polling!)
     private static let autoMuteMicDefaultsKey = "TouchBarCockpit.autoMuteMicWhenIdle"
@@ -213,6 +235,19 @@ final class AudioController {
             self?.handleDefaultInputChanged()
         }
 
+        // Event-driven IOKit Accessory Power Source listener (instant updates when AirPods/Case start or stop charging!)
+        if accessoryPSRunLoopSource == nil {
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            if let src = TBAudioCreateAccessoryPSNotificationSource({ rawCtx in
+                guard let rawCtx = rawCtx else { return }
+                let controller = Unmanaged<AudioController>.fromOpaque(rawCtx).takeUnretainedValue()
+                controller.handleAccessoryPowerSourceNotification()
+            }, ctx)?.takeRetainedValue() {
+                accessoryPSRunLoopSource = src
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+            }
+        }
+
         // Populate connected AirPods & Microphone observers immediately on launch (0 polling)
         btQueue.async { [weak self] in
             self?.refreshConnectedAirPodsSync(force: true)
@@ -248,6 +283,18 @@ final class AudioController {
         }
     }
 
+    private func handleAccessoryPowerSourceNotification() {
+        btQueue.async { [weak self] in
+            guard let self = self, !self.isPollingSuspended, self.lastKnownAirPodsDeviceID != nil else { return }
+            self.pendingAccessoryPSRefresh?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.refreshConnectedAirPodsSync(force: true)
+            }
+            self.pendingAccessoryPSRefresh = work
+            self.btQueue.asyncAfter(deadline: .now() + 0.18, execute: work)
+        }
+    }
+
     private func refreshConnectedAirPodsSync(force: Bool = false) {
         guard !isPollingSuspended else { return }
         let outputs = listOutputDevices()
@@ -260,13 +307,21 @@ final class AudioController {
             }
             let bat = fetchBluetoothBatterySync(matching: airpods.name, force: force)
             ensureAirPodsRefreshTimer()
+            let resolvedName = bat?.deviceName ?? airpods.name
+            if !presenceChanged && resolvedName == lastEmittedAirPodsName && bat == lastEmittedAirPodsBattery {
+                return
+            }
+            lastEmittedAirPodsName = resolvedName
+            lastEmittedAirPodsBattery = bat
             DispatchQueue.main.async { [weak self] in
-                self?.onAirPodsStatusChanged?(bat?.deviceName ?? airpods.name, bat)
+                self?.onAirPodsStatusChanged?(resolvedName, bat)
             }
         } else {
             let wasConnected = (lastKnownAirPodsDeviceID != nil)
             lastKnownAirPodsDeviceID = nil
             lastBTBatteryCache = nil
+            lastEmittedAirPodsName = nil
+            lastEmittedAirPodsBattery = nil
             stopAirPodsRefreshTimer()
             if wasConnected || force {
                 DispatchQueue.main.async { [weak self] in
@@ -1255,7 +1310,135 @@ final class AudioController {
         return cachedCaseBatteryByDevice[key]
     }
 
-    /// Reads connected Bluetooth headset/AirPods battery levels on-demand (coalesced within 4s to prevent double spawns).
+    /// Fast (<0.2ms, zero-subprocess) native IOKit Accessory Power Source lookup with per-part charging flags!
+    private func fetchIOPSAccessoryBatterySync(matching deviceName: String) -> BluetoothBatteryInfo? {
+        guard let blob = TBAudioCopyPowerSourcesByType(4)?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef],
+              !list.isEmpty else {
+            return nil
+        }
+
+        let targetLower = deviceName.lowercased()
+        var matchedDisplayName: String? = nil
+        var leftPct: Int? = nil
+        var rightPct: Int? = nil
+        var casePct: Int? = nil
+        var mainPct: Int? = nil
+        var leftChg = false
+        var rightChg = false
+        var caseChg = false
+        var mainChg = false
+
+        func isChargingDict(_ d: [String: Any]) -> Bool {
+            if let b = d["Is Charging"] as? Bool, b { return true }
+            if let n = d["Is Charging"] as? NSNumber, n.intValue != 0 { return true }
+            if let state = d["Power Source State"] as? String, state == "AC Power" {
+                let isCharged = (d["Is Charged"] as? Bool) ?? ((d["Is Charged"] as? NSNumber)?.intValue ?? 0 != 0)
+                if !isCharged { return true }
+            }
+            return false
+        }
+
+        func capacityInt(_ d: [String: Any]) -> Int? {
+            if let n = d["Current Capacity"] as? NSNumber {
+                let v = n.intValue
+                return (v >= 0 && v <= 100) ? v : nil
+            }
+            return nil
+        }
+
+        func baseNameMatches(_ rawName: String) -> Bool {
+            let nl = rawName.lowercased()
+            if nl == targetLower || nl.contains(targetLower) || targetLower.contains(nl) {
+                return true
+            }
+            for suffix in [" case", " left", " right"] {
+                if nl.hasSuffix(suffix) {
+                    let trimmed = String(nl.dropLast(suffix.count))
+                    if trimmed == targetLower || trimmed.contains(targetLower) || targetLower.contains(trimmed) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+
+        for ps in list {
+            guard let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any],
+                  let rawName = desc["Name"] as? String,
+                  baseNameMatches(rawName) else {
+                continue
+            }
+
+            let part = (desc["Part Identifier"] as? String)?.lowercased() ?? ""
+            let cat = (desc["Accessory Category"] as? String)?.lowercased() ?? ""
+
+            if part == "case" || cat.contains("case") {
+                if let cap = capacityInt(desc) {
+                    casePct = cap
+                }
+                caseChg = isChargingDict(desc)
+                continue
+            }
+
+            if matchedDisplayName == nil {
+                matchedDisplayName = rawName
+            }
+
+            if let combinedParts = desc["Combined Parts"] as? [[String: Any]], !combinedParts.isEmpty {
+                for sub in combinedParts {
+                    let subPart = (sub["Part Identifier"] as? String)?.lowercased() ?? ""
+                    if subPart == "left" {
+                        if let cap = capacityInt(sub) { leftPct = cap }
+                        leftChg = isChargingDict(sub)
+                    } else if subPart == "right" {
+                        if let cap = capacityInt(sub) { rightPct = cap }
+                        rightChg = isChargingDict(sub)
+                    } else if subPart == "case" {
+                        if let cap = capacityInt(sub) { casePct = cap }
+                        caseChg = isChargingDict(sub)
+                    }
+                }
+            } else if part == "left" {
+                if let cap = capacityInt(desc) { leftPct = cap }
+                leftChg = isChargingDict(desc)
+            } else if part == "right" {
+                if let cap = capacityInt(desc) { rightPct = cap }
+                rightChg = isChargingDict(desc)
+            } else {
+                if let cap = capacityInt(desc) { mainPct = cap }
+                mainChg = isChargingDict(desc)
+            }
+        }
+
+        guard leftPct != nil || rightPct != nil || casePct != nil || mainPct != nil else {
+            return nil
+        }
+
+        let resolvedName = matchedDisplayName ?? deviceName
+        let nl = resolvedName.lowercased()
+        let liveCase = casePct.map { "\($0)%" }
+        if let liveCase = liveCase {
+            storeCachedCaseBattery(liveCase, forKey: nl)
+        }
+        let effectiveCase = liveCase
+            ?? cachedCaseBattery(forKey: nl)
+            ?? cachedCaseBattery(forKey: targetLower)
+
+        return BluetoothBatteryInfo(
+            deviceName: resolvedName,
+            left: leftPct.map { "\($0)%" },
+            right: rightPct.map { "\($0)%" },
+            caseLevel: effectiveCase,
+            main: mainPct.map { "\($0)%" },
+            isLeftCharging: leftChg,
+            isRightCharging: rightChg,
+            isCaseCharging: liveCase != nil ? caseChg : false,
+            isMainCharging: mainChg
+        )
+    }
+
+    /// Reads connected Bluetooth headset/AirPods battery & charging state (prefers instant zero-fork IOKit Accessory Power Sources, falling back to system_profiler).
     func fetchBluetoothBatterySync(matching deviceName: String, force: Bool = false) -> BluetoothBatteryInfo? {
         let now = CFAbsoluteTimeGetCurrent()
         let targetLower = deviceName.lowercased()
@@ -1266,6 +1449,11 @@ final class AudioController {
             }
         }
         lastBTBatteryFetchTime = now
+
+        if let iops = fetchIOPSAccessoryBatterySync(matching: deviceName) {
+            lastBTBatteryCache = iops
+            return iops
+        }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")

@@ -15,9 +15,18 @@ BIN_PATH="$(swift build -c release --show-bin-path)/${APP_NAME}"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS"
 mkdir -p "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/Helpers"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/${APP_NAME}"
 chmod +x "$APP_DIR/Contents/MacOS/${APP_NAME}"
+
+# Bundle the minimal, opt-in SMC fan control helper (never installed unless the user explicitly enables Fan Control)
+if [[ -f "$ROOT_DIR/Sources/TouchBarFanCtl/main.c" ]]; then
+    clang -O2 -Wall -Wextra -framework IOKit -framework CoreFoundation \
+        "$ROOT_DIR/Sources/TouchBarFanCtl/main.c" \
+        -o "$APP_DIR/Contents/Helpers/touchbar-fanctl"
+    chmod 755 "$APP_DIR/Contents/Helpers/touchbar-fanctl"
+fi
 
 if [[ -f "$ROOT_DIR/Resources/AppIcon.icns" ]]; then
     cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"

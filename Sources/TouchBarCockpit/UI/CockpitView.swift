@@ -25,6 +25,7 @@ final class CockpitView: NSView {
         case infoToast(title: String, detail: String, accent: NSColor)
         case airpodsToast(name: String, battery: BluetoothBatteryInfo?, startTime: CFAbsoluteTime, duration: TimeInterval)
         case inspector(InspectorKind)
+        case fanSlider
         case media
         case agentFlash(agent: String, startTime: CFAbsoluteTime)
         case commandFlash(ok: Bool, command: String, duration: String, startTime: CFAbsoluteTime)
@@ -41,6 +42,7 @@ final class CockpitView: NSView {
         case home
         case media(pinned: Bool)
         case inspector(InspectorKind)
+        case fanSlider
     }
 
     private var isCapturingSnapshot: Bool = false
@@ -48,6 +50,10 @@ final class CockpitView: NSView {
         didSet {
             if !isCapturingSnapshot {
                 updateHomeAirPodsSpinLayers()
+                if case .fanSlider = activeHUD {
+                } else {
+                    stopFanSliderAnimTimer()
+                }
             }
         }
     }
@@ -153,6 +159,31 @@ final class CockpitView: NSView {
     private var isMicInUse: Bool = false
     private var isSystemMicMuted: Bool = false
 
+    // Opt-In Hardware Fan Control State (Auto / Full Blast / Custom RPM Slider inside Thermals Inspector)
+    private enum FanPillButton {
+        case auto
+        case fullBlast
+        case custom
+    }
+    private enum FanSliderButton {
+        case back
+        case auto
+        case close
+    }
+    private var fanControlState = FanControlSnapshot()
+    private var fanPressedPill: FanPillButton? = nil
+    private var fanSliderTargetRPM: Double = 3600.0
+    private var fanSliderDragging: Bool = false
+    private var fanSliderHasMoved: Bool = false
+    private var fanSliderAnchorX: CGFloat = 0.0
+    private var fanSliderLastUserWriteTime: CFAbsoluteTime = 0.0
+    private var fanSliderRecentSamples: [(time: TimeInterval, x: CGFloat)] = []
+    private var fanSliderPressedButton: FanSliderButton? = nil
+    private var fanSliderAnimTimer: Timer? = nil
+    private var fanSpinAngle: CGFloat = 0.0
+    private var fanFlowPhase: Double = 0.0
+    private var fanAnimLastTime: CFAbsoluteTime = 0.0
+
     // 60 FPS Rotating AirPods Pro 2 Sprite Sheet (pre-decoded native BGRA bitmap; loaded while AirPods connected or toast/inspector active, released on disconnect = 0 idle RAM)
     private var airpodsSpriteSheet: CGImage? = nil
     private var airpodsToastBackdrop: CGImage? = nil
@@ -219,6 +250,9 @@ final class CockpitView: NSView {
         case mediaButtonTap(button: MediaButton)
         case airpodsModeTap(mode: AirPodsListeningMode)
         case airpodsCloseTap
+        case thermalFanPillTap(button: FanPillButton)
+        case fanSliderButtonTap(button: FanSliderButton)
+        case fanSliderDrag
         case mediaScrubbing
         case mediaJogScrubbing(startX: CGFloat, lastStep: Int)
         case mediaMetaSwipe(startX: CGFloat, currentDX: CGFloat)
@@ -359,6 +393,10 @@ final class CockpitView: NSView {
     var onToggleKeepAwake: (() -> Void)?
     var onToggleMicMute: (() -> Void)?
     var onUnmuteMic: (() -> Void)?
+    var onRefreshFanState: (() -> Void)?
+    var onSetFanAuto: (() -> Void)?
+    var onSetFanFullBlast: (() -> Void)?
+    var onSetFanCustomRPM: ((_ rpm: Double, _ debounced: Bool) -> Void)?
 
     // MARK: - Init
     override init(frame frameRect: NSRect) {
@@ -458,6 +496,8 @@ final class CockpitView: NSView {
                 }
             }
             needsDisplay = true
+        case .fanSlider:
+            needsDisplay = true
         default:
             break
         }
@@ -526,8 +566,11 @@ final class CockpitView: NSView {
             cancelHUDTransition()
             airpodsAnimTimer?.invalidate()
             airpodsAnimTimer = nil
+            stopFanSliderAnimTimer()
         } else if case .inspector(.airpods) = activeHUD, airpodsAnimTimer == nil {
             startAirPodsInspectorAnimTimer()
+        } else if case .fanSlider = activeHUD, fanSliderAnimTimer == nil {
+            startFanSliderAnimTimer()
         }
         configureMascotTimer()
         updateHomeAirPodsSpinLayers()
@@ -811,6 +854,28 @@ final class CockpitView: NSView {
         }
     }
 
+    func updateFanControlState(_ state: FanControlSnapshot) {
+        self.fanControlState = state
+        let now = CFAbsoluteTimeGetCurrent()
+        // Never let an in-flight/slightly-delayed SMC readback snap the slider back right after user tap/drag!
+        if !fanSliderDragging && (now - fanSliderLastUserWriteTime) >= 0.85 {
+            if case .custom(let rpm) = state.mode {
+                fanSliderTargetRPM = rpm
+            } else if case .fullBlast = state.mode {
+                fanSliderTargetRPM = state.maxRPM
+            }
+        }
+        if case .fanSlider = activeHUD {
+            if !state.enabled || !state.available {
+                openInspector(.thermal, animated: false)
+            } else {
+                needsDisplay = true
+            }
+        } else if case .inspector(.thermal) = activeHUD {
+            needsDisplay = true
+        }
+    }
+
     func updateConnectedAirPods(name: String?, battery: BluetoothBatteryInfo?) {
         connectedAirPodsName = name
         connectedAirPodsBattery = battery
@@ -1043,6 +1108,9 @@ final class CockpitView: NSView {
         case .inspector(let kind):
             sliderReturnTarget = .inspector(kind)
             numericRoller.resetPrefix("slider.")
+        case .fanSlider:
+            sliderReturnTarget = .fanSlider
+            numericRoller.resetPrefix("slider.")
         case .volume, .brightness, .keyboardBrightness:
             break
         default:
@@ -1082,6 +1150,8 @@ final class CockpitView: NSView {
             needsDisplay = true
         case .inspector(let kind):
             openInspector(kind, animated: false)
+        case .fanSlider:
+            openFanSliderHUD()
         }
     }
 
@@ -1258,6 +1328,12 @@ final class CockpitView: NSView {
         mediaPressedButton = nil
         airpodsPressedMode = nil
         airpodsClosePressed = false
+        fanPressedPill = nil
+        fanSliderPressedButton = nil
+        if fanSliderDragging {
+            fanSliderDragging = false
+            onSetFanCustomRPM?(fanSliderTargetRPM, false)
+        }
         isScrubbingMedia = false
         metaSwipeOffsetX = 0
         metaSwipeArmedDir = 0
@@ -1972,6 +2048,12 @@ final class CockpitView: NSView {
         mediaPressedButton = nil
         airpodsPressedMode = nil
         airpodsClosePressed = false
+        fanPressedPill = nil
+        fanSliderPressedButton = nil
+        if fanSliderDragging {
+            fanSliderDragging = false
+            onSetFanCustomRPM?(fanSliderTargetRPM, false)
+        }
         isScrubbingMedia = false
         metaSwipeOffsetX = 0
         metaSwipeArmedDir = 0
@@ -2027,7 +2109,7 @@ final class CockpitView: NSView {
         let metaMarquee = mediaMetaNeedsMarquee()
         let lineMarquee = mediaLineLyricNeedsMarquee()
         let wordAnim = mediaNeedsWordSyncAnimation()
-        let matrixAnim = (mediaState.canSeek && mediaState.duration > 0 && mediaState.isPlaying)
+        let matrixAnim = mediaState.isPlaying
         let hasLyrics = hasActiveSyncedLyrics
 
         let interval: TimeInterval
@@ -2093,7 +2175,7 @@ final class CockpitView: NSView {
             // Mark each zone as a disjoint dirty rect so left meta + right scrubber never force redraws of stationary middle lyrics!
             let scrubberDue = (self.mediaMarqueeTickCount % scrubberRedrawEvery == 0) || secondTicked
             if scrubberDue {
-                self.setNeedsDisplay(r.scrubberHit)
+                self.setNeedsDisplay((self.mediaState.canSeek && self.mediaState.duration > 0) ? r.scrubberHit : r.jogHit)
             }
             if metaMarquee && (!wordAnim || self.mediaMarqueeTickCount % 2 == 0) {
                 self.setNeedsDisplay(r.meta)
@@ -2217,6 +2299,62 @@ final class CockpitView: NSView {
                     setNeedsDisplay(hit.rect)
                     return
                 }
+            }
+
+            // If Thermal Inspector is open with opt-in Fan Control enabled, route taps on AUTO / MAX / CUSTOM pills
+            if case .inspector(.thermal) = activeHUD, fanControlState.enabled, metrics.fanAvailable {
+                let pills = thermalFanPillRects(in: bounds)
+                if pills.auto.contains(pt) {
+                    fanPressedPill = .auto
+                    gestureMode = .thermalFanPillTap(button: .auto)
+                    setNeedsDisplay(pills.auto)
+                    return
+                } else if pills.fullBlast.contains(pt) {
+                    fanPressedPill = .fullBlast
+                    gestureMode = .thermalFanPillTap(button: .fullBlast)
+                    setNeedsDisplay(pills.fullBlast)
+                    return
+                } else if pills.custom.contains(pt) {
+                    fanPressedPill = .custom
+                    gestureMode = .thermalFanPillTap(button: .custom)
+                    setNeedsDisplay(pills.custom)
+                    return
+                }
+            }
+
+            // If Custom Fan RPM Slider HUD is open, route ALL 1-finger touches cleanly (never fall through to Media long-press!)
+            if case .fanSlider = activeHUD {
+                let layout = fanSliderLayout(for: bounds)
+                if layout.backRect.insetBy(dx: -3, dy: -3).contains(pt) {
+                    fanSliderPressedButton = .back
+                    gestureMode = .fanSliderButtonTap(button: .back)
+                    setNeedsDisplay(layout.backRect)
+                    return
+                } else if layout.autoRect.insetBy(dx: -3, dy: -3).contains(pt) {
+                    fanSliderPressedButton = .auto
+                    gestureMode = .fanSliderButtonTap(button: .auto)
+                    setNeedsDisplay(layout.autoRect)
+                    return
+                } else if layout.closeRect.insetBy(dx: -3, dy: -3).contains(pt) {
+                    fanSliderPressedButton = .close
+                    gestureMode = .fanSliderButtonTap(button: .close)
+                    setNeedsDisplay(layout.closeRect)
+                    return
+                } else if layout.trackHitRect.contains(pt) {
+                    fanSliderDragging = true
+                    fanSliderHasMoved = false
+                    fanSliderAnchorX = pt.x
+                    fanSliderRecentSamples = [(now, pt.x)]
+                    let rpm = fanRPM(forX: pt.x, trackRect: layout.trackRect)
+                    fanSliderTargetRPM = rpm
+                    fanSliderLastUserWriteTime = CFAbsoluteTimeGetCurrent()
+                    gestureMode = .fanSliderDrag
+                    // Apply direct tap immediately (not debounced!) so even a 15ms quick click works 100% of the time!
+                    onSetFanCustomRPM?(rpm, false)
+                    needsDisplay = true
+                    return
+                }
+                return
             }
 
             // If Media Overlay is currently open, route 1-finger touches directly to Media controls / swipes / scrubber
@@ -2524,6 +2662,65 @@ final class CockpitView: NSView {
                 gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
             }
 
+        case .thermalFanPillTap:
+            if count >= 4 {
+                fanPressedPill = nil
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                fanPressedPill = nil
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
+                fanPressedPill = nil
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            }
+
+        case .fanSliderButtonTap:
+            if count >= 4 {
+                fanSliderPressedButton = nil
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                fanSliderPressedButton = nil
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
+                fanSliderPressedButton = nil
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            }
+
+        case .fanSliderDrag:
+            if count >= 4 {
+                fanSliderDragging = false
+                enterKeyboardBrightnessSlide(touches: active, now: now)
+            } else if count == 3 {
+                fanSliderDragging = false
+                enterDisplayBrightnessPendingOrSlide(touches: active, avgX: avgX, now: now)
+            } else if count == 2 {
+                fanSliderDragging = false
+                let v = AudioController.shared.getVolume()
+                gestureMode = .twoFingerPending(startX: avgX, startTime: now, startVolume: v)
+            } else {
+                // 4.5pt deadband on initial touch so a quick finger tap (with minor pad roll) never shifts the tapped RPM!
+                if !fanSliderHasMoved {
+                    if abs(avgX - fanSliderAnchorX) < 4.5 {
+                        return
+                    }
+                    fanSliderHasMoved = true
+                }
+                fanSliderRecentSamples.append((now, avgX))
+                if fanSliderRecentSamples.count > 8 {
+                    fanSliderRecentSamples.removeFirst(fanSliderRecentSamples.count - 8)
+                }
+                let layout = fanSliderLayout(for: bounds)
+                let rpm = fanRPM(forX: avgX, trackRect: layout.trackRect)
+                if abs(rpm - fanSliderTargetRPM) >= 1.0 {
+                    fanSliderTargetRPM = rpm
+                    fanSliderLastUserWriteTime = CFAbsoluteTimeGetCurrent()
+                    onSetFanCustomRPM?(rpm, true)
+                    needsDisplay = true
+                }
+            }
+
         case .longPressConsumed:
             break
 
@@ -2708,6 +2905,48 @@ final class CockpitView: NSView {
                 }
             }
 
+        case .thermalFanPillTap(let button):
+            fanPressedPill = nil
+            switch button {
+            case .auto:
+                onSetFanAuto?()
+                needsDisplay = true
+            case .fullBlast:
+                onSetFanFullBlast?()
+                needsDisplay = true
+            case .custom:
+                openFanSliderHUD()
+            }
+
+        case .fanSliderButtonTap(let button):
+            fanSliderPressedButton = nil
+            switch button {
+            case .back, .close:
+                // Exiting Custom RPM slider always returns cleanly to the Expanded Thermals View!
+                openInspector(.thermal, animated: false)
+            case .auto:
+                onSetFanAuto?()
+                openInspector(.thermal, animated: false)
+            }
+
+        case .fanSliderDrag:
+            fanSliderDragging = false
+            // Capacitive Touch Bar lift-edge jitter guard: if the final <=30ms frame spiked >5.5pt sideways
+            // right as the finger rolled off the glass, revert to the stable pre-lift position!
+            if fanSliderHasMoved, let last = fanSliderRecentSamples.last {
+                if let stable = fanSliderRecentSamples.last(where: { (now - $0.time) >= 0.032 && (now - $0.time) <= 0.12 }),
+                   abs(last.x - stable.x) > 5.5,
+                   (last.time - stable.time) < 0.055 {
+                    let layout = fanSliderLayout(for: bounds)
+                    fanSliderTargetRPM = fanRPM(forX: stable.x, trackRect: layout.trackRect)
+                }
+            }
+            fanSliderRecentSamples.removeAll(keepingCapacity: true)
+            fanSliderHasMoved = false
+            fanSliderLastUserWriteTime = CFAbsoluteTimeGetCurrent()
+            onSetFanCustomRPM?(fanSliderTargetRPM, false)
+            needsDisplay = true
+
         case .mediaMetaSwipe(_, let currentDX):
             metaSwipeOffsetX = 0
             metaSwipeArmedDir = 0
@@ -2814,6 +3053,12 @@ final class CockpitView: NSView {
         mediaPressedButton = nil
         airpodsPressedMode = nil
         airpodsClosePressed = false
+        fanPressedPill = nil
+        fanSliderPressedButton = nil
+        if fanSliderDragging {
+            fanSliderDragging = false
+            onSetFanCustomRPM?(fanSliderTargetRPM, false)
+        }
         isScrubbingMedia = false
         metaSwipeOffsetX = 0
         metaSwipeArmedDir = 0
@@ -3263,9 +3508,80 @@ final class CockpitView: NSView {
             refreshTopProcesses(isCPU: true)
         } else if kind == .ram {
             refreshTopProcesses(isCPU: false)
+        } else if kind == .thermal {
+            fanPressedPill = nil
+            onRefreshFanState?()
         } else if kind == .agent {
             onRefreshAgentStats?()
         }
+    }
+
+    private func openFanSliderHUD() {
+        let minR = fanControlState.minRPM > 0 ? fanControlState.minRPM : max(1000.0, metrics.fanMinRPM)
+        let maxR = fanControlState.maxRPM > minR ? fanControlState.maxRPM : max(minR + 500.0, metrics.fanMaxRPM)
+        let initial: Double
+        switch fanControlState.mode {
+        case .custom(let rpm):
+            initial = rpm
+        case .fullBlast:
+            initial = maxR
+        case .auto:
+            let cur = metrics.fanRPM > minR ? metrics.fanRPM : (minR + (maxR - minR) * 0.35)
+            initial = round(cur / 50.0) * 50.0
+        }
+        fanSliderTargetRPM = max(minR, min(maxR, initial))
+        fanSliderDragging = false
+        fanSliderPressedButton = nil
+        fanPressedPill = nil
+        hudDismissTimer?.invalidate()
+        cancelHUDTransition()
+        numericRoller.resetPrefix("fanslider.")
+        activeHUD = .fanSlider
+        configureMascotTimer()
+        startFanSliderAnimTimer()
+        onRefreshFanState?()
+        needsDisplay = true
+    }
+
+    private func startFanSliderAnimTimer() {
+        fanSliderAnimTimer?.invalidate()
+        guard isMascotAnimationAllowed, previewTimeOverride == nil else { return }
+        fanAnimLastTime = CFAbsoluteTimeGetCurrent()
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self = self, case .fanSlider = self.activeHUD else {
+                t.invalidate()
+                self?.fanSliderAnimTimer = nil
+                return
+            }
+            let now = CFAbsoluteTimeGetCurrent()
+            let dt = min(0.05, max(0.001, now - self.fanAnimLastTime))
+            self.fanAnimLastTime = now
+
+            let minR = self.fanControlState.minRPM > 0 ? self.fanControlState.minRPM : max(1000.0, self.metrics.fanMinRPM)
+            let maxR = self.fanControlState.maxRPM > minR ? self.fanControlState.maxRPM : max(minR + 500.0, self.metrics.fanMaxRPM)
+            let span = max(1.0, maxR - minR)
+            // Blend visual spin speed slightly toward target RPM while dragging so it responds instantaneously!
+            let effRPM = self.fanSliderDragging ? self.fanSliderTargetRPM : max(self.metrics.fanRPM, self.fanSliderTargetRPM * 0.85)
+            let speedFrac = max(0.0, min(1.0, (effRPM - minR) / span))
+
+            // Smooth phase-integrated turbine rotation (0.75 rev/s at idle -> 4.6 rev/s at full blast)
+            let revsPerSec = 0.75 + 3.85 * speedFrac
+            self.fanSpinAngle = (self.fanSpinAngle - CGFloat(dt * revsPerSec * 2.0 * .pi))
+                .truncatingRemainder(dividingBy: CGFloat(2.0 * .pi))
+            // Smooth wind-tunnel slipstream velocity (calm breeze -> screaming jet stream!)
+            self.fanFlowPhase += dt * (3.2 + 12.8 * speedFrac)
+
+            let layout = self.fanSliderLayout(for: self.bounds)
+            self.setNeedsDisplay(layout.iconRect.union(layout.trackHitRect))
+        }
+        timer.tolerance = 0.002
+        RunLoop.main.add(timer, forMode: .common)
+        fanSliderAnimTimer = timer
+    }
+
+    private func stopFanSliderAnimTimer() {
+        fanSliderAnimTimer?.invalidate()
+        fanSliderAnimTimer = nil
     }
 
     private func refreshTopProcesses(isCPU: Bool) {
@@ -3325,7 +3641,19 @@ final class CockpitView: NSView {
                 }
                 return
             }
+            // In Thermal Inspector with Fan Controls enabled, avoid accidental close when tapping tiny gaps between AUTO/MAX/CUSTOM pills
+            if kind == .thermal, fanControlState.enabled, metrics.fanAvailable {
+                let pills = thermalFanPillRects(in: bounds)
+                let closeRect = NSRect(x: bounds.width - 34, y: 0, width: 34, height: bounds.height)
+                if closeRect.contains(point) || point.x < pills.groupMinX - 4.0 {
+                    dismissActiveHUD(animated: true)
+                }
+                return
+            }
             dismissActiveHUD(animated: true)
+            return
+        }
+        if case .fanSlider = activeHUD {
             return
         }
         if case .agentFlash = activeHUD {
@@ -3489,6 +3817,10 @@ final class CockpitView: NSView {
 
         case .inspector(let kind):
             drawInspectorHUD(ctx: ctx, kind: kind, dirtyRect: dirtyRect)
+            return
+
+        case .fanSlider:
+            drawFanSliderHUD(ctx: ctx, dirtyRect: dirtyRect)
             return
 
         case .media:
@@ -4092,7 +4424,10 @@ final class CockpitView: NSView {
             return NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 1.0)
         }
 
-        let budsColor = batteryTint(budsPct)
+        let budsCharging = bat?.isAnyBudCharging ?? false
+        let caseCharging = bat?.isCaseCharging ?? false
+        let chargingGreen = NSColor(calibratedRed: 0.24, green: 0.94, blue: 0.56, alpha: 1.0)
+        let budsColor = budsCharging ? chargingGreen : batteryTint(budsPct)
         let budsText = budsPct.map { "\($0)%" } ?? "--"
         let iconColW: CGFloat = 13.8
         let useGPUBudsLayer = (previewTimeOverride == nil && !homeAirPodsBudsLayer.isHidden)
@@ -4121,12 +4456,19 @@ final class CockpitView: NSView {
             }
         }
         if regionNeedsDraw(budsTextZone, dirtyRect: dirtyRect) {
-            drawTextRight(budsText, rightX: rect.maxX - padX, y: 16.2, size: 9.2, weight: .bold, color: budsColor, mono: true)
+            let rightEdge = rect.maxX - padX
+            drawTextRight(budsText, rightX: rightEdge, y: 16.2, size: 9.2, weight: .bold, color: budsColor, mono: true)
+            if budsCharging, let bolt = cachedTintedSymbol("bolt.fill", pointSize: 7.4, color: chargingGreen) {
+                let textW = numericRoller.measureStaticWidth(budsText, font: Self.cachedFont(size: 9.2, weight: .bold, mono: true))
+                let sz = bolt.size
+                let bx = max(rect.minX + padX + iconColW + 1.0, rightEdge - textW - 1.5 - sz.width)
+                bolt.draw(in: NSRect(x: bx, y: 21.0 - sz.height * 0.5, width: sz.width, height: sz.height))
+            }
         }
 
         // Row 2: Mini MagSafe Case (GPU CAKeyframeAnimation sublayer live, or static Frame 0 in snapshots) + Case %, otherwise sleek buds bar
         if let cPct = casePct {
-            let cColor = batteryTint(cPct)
+            let cColor = caseCharging ? chargingGreen : batteryTint(cPct)
             let caseIconZone = NSRect(x: rect.minX + padX - 1.0, y: 2.0, width: iconColW + 2.0, height: 12.5)
             let caseTextZone = NSRect(x: rect.minX + padX + iconColW + 1.0, y: 2.0, width: max(1, rect.width - padX - iconColW - 1.0), height: 13.0)
             if !useGPUCaseLayer && regionNeedsDraw(caseIconZone, dirtyRect: dirtyRect) {
@@ -4148,7 +4490,15 @@ final class CockpitView: NSView {
                 }
             }
             if regionNeedsDraw(caseTextZone, dirtyRect: dirtyRect) {
-                drawTextRight("\(cPct)%", rightX: rect.maxX - padX, y: 3.5, size: 8.6, weight: .semibold, color: cColor.withAlphaComponent(0.92), mono: true)
+                let rightEdge = rect.maxX - padX
+                let cText = "\(cPct)%"
+                drawTextRight(cText, rightX: rightEdge, y: 3.5, size: 8.6, weight: .semibold, color: cColor.withAlphaComponent(caseCharging ? 1.0 : 0.92), mono: true)
+                if caseCharging, let bolt = cachedTintedSymbol("bolt.fill", pointSize: 7.0, color: chargingGreen) {
+                    let textW = numericRoller.measureStaticWidth(cText, font: Self.cachedFont(size: 8.6, weight: .semibold, mono: true))
+                    let sz = bolt.size
+                    let bx = max(rect.minX + padX + iconColW + 1.0, rightEdge - textW - 1.5 - sz.width)
+                    bolt.draw(in: NSRect(x: bx, y: 8.2 - sz.height * 0.5, width: sz.width, height: sz.height))
+                }
             }
         } else {
             let barZone = NSRect(x: rect.minX + padX, y: 3.0, width: max(14, rect.width - padX * 2), height: 9.5)
@@ -4690,14 +5040,15 @@ final class CockpitView: NSView {
             drawDivider(ctx: ctx, x: layout.divider1X, height: bounds.height)
         }
 
-        // Zone 2: Live Battery Chips (L / R / CASE) with In-Ear Indicators
+        // Zone 2: Live Battery Chips (L / R / CASE) with In-Ear & Charging Indicators
         if dirtyRect.intersects(layout.batteryZone) {
             let bat = connectedAirPodsBattery
             let snap = airpodsControlSnapshot
-            let chips: [(label: String, pctStr: String, pctVal: Int?, placement: AirPodsEarPlacement?)] = [
-                ("L", bat?.left ?? "--", bat?.left.map { parsePercentInt($0) }, snap?.leftPlacement),
-                ("R", bat?.right ?? "--", bat?.right.map { parsePercentInt($0) }, snap?.rightPlacement),
-                ("CASE", bat?.caseLevel ?? "--", bat?.caseLevel.map { parsePercentInt($0) }, nil)
+            let chargingGreen = NSColor(calibratedRed: 0.24, green: 0.94, blue: 0.56, alpha: 1.0)
+            let chips: [(label: String, pctStr: String, pctVal: Int?, placement: AirPodsEarPlacement?, isCharging: Bool)] = [
+                ("L", bat?.left ?? "--", bat?.left.map { parsePercentInt($0) }, snap?.leftPlacement, bat?.isLeftCharging ?? false),
+                ("R", bat?.right ?? "--", bat?.right.map { parsePercentInt($0) }, snap?.rightPlacement, bat?.isRightCharging ?? false),
+                ("CASE", bat?.caseLevel ?? "--", bat?.caseLevel.map { parsePercentInt($0) }, nil, bat?.isCaseCharging ?? false)
             ]
             let chipW: CGFloat = 68.0
             let chipGap: CGFloat = 6.0
@@ -4709,6 +5060,8 @@ final class CockpitView: NSView {
                 let fillCol: NSColor
                 if chip.pctVal == nil {
                     fillCol = NSColor(calibratedWhite: 0.32, alpha: 1.0)
+                } else if chip.isCharging {
+                    fillCol = chargingGreen
                 } else if pct < 18 {
                     fillCol = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: 1.0)
                 } else if pct < 36 {
@@ -4721,19 +5074,39 @@ final class CockpitView: NSView {
                 ctx.setFillColor(NSColor(calibratedWhite: 0.125, alpha: 1.0).cgColor)
                 ctx.addPath(cp)
                 ctx.fillPath()
+                if chip.isCharging {
+                    ctx.setStrokeColor(chargingGreen.withAlphaComponent(0.55).cgColor)
+                    ctx.setLineWidth(0.8)
+                    ctx.addPath(cp)
+                    ctx.strokePath()
+                }
                 ctx.restoreGState()
 
                 drawText(chip.label, at: NSPoint(x: cr.minX + 5.5, y: cr.minY + 11.0), size: 7.5, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: 1.0), mono: true)
 
-                // Tiny in-ear indicator dot right beside L / R tag when actively worn
-                if let p = chip.placement, p == .inEar {
+                // Tiny in-ear indicator dot right beside L / R tag when actively worn (unless charging in case)
+                if !chip.isCharging, let p = chip.placement, p == .inEar {
                     ctx.saveGState()
                     ctx.setFillColor(NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.56, alpha: 0.95).cgColor)
                     ctx.fillEllipse(in: CGRect(x: cr.minX + 14.5, y: cr.minY + 13.5, width: 3.6, height: 3.6))
                     ctx.restoreGState()
                 }
 
-                drawTextRight(chip.pctStr, rightX: cr.maxX - 5.5, y: cr.minY + 10.5, size: 8.6, weight: .bold, color: chip.pctVal != nil ? .white : NSColor(calibratedWhite: 0.45, alpha: 1.0), mono: true)
+                let pctRightX = cr.maxX - 5.5
+                drawTextRight(
+                    chip.pctStr,
+                    rightX: pctRightX,
+                    y: cr.minY + 10.5,
+                    size: 8.6,
+                    weight: .bold,
+                    color: chip.isCharging ? chargingGreen : (chip.pctVal != nil ? .white : NSColor(calibratedWhite: 0.45, alpha: 1.0)),
+                    mono: true
+                )
+                if chip.isCharging, let bolt = cachedTintedSymbol("bolt.fill", pointSize: 7.4, color: chargingGreen) {
+                    let pctW = numericRoller.measureStaticWidth(chip.pctStr, font: Self.cachedFont(size: 8.6, weight: .bold, mono: true))
+                    let sz = bolt.size
+                    bolt.draw(in: NSRect(x: pctRightX - pctW - 1.5 - sz.width, y: cr.minY + 15.2 - sz.height * 0.5, width: sz.width, height: sz.height))
+                }
 
                 let barR = CGRect(x: cr.minX + 5.5, y: cr.minY + 4.0, width: cr.width - 11.0, height: 3.8)
                 drawRoundedBar(ctx: ctx, rect: barR, fraction: CGFloat(pct) / 100.0, fillColor: fillCol)
@@ -5155,15 +5528,84 @@ final class CockpitView: NSView {
         }
     }
 
-    // MARK: - 3. M2 Thermal & Fan Expanded Inspector (Die Avg/Peak + P/E/SoC Clusters + Temp Graph + Fan Gauge)
+    private struct ThermalFanPillRects {
+        let auto: CGRect
+        let fullBlast: CGRect
+        let custom: CGRect
+        let groupMinX: CGFloat
+    }
+
+    private func thermalFanPillRects(in boundsRect: NSRect) -> ThermalFanPillRects {
+        let h = boundsRect.height
+        let closeW: CGFloat = 28
+        let closeMinX = boundsRect.width - 6 - closeW
+        let rightEdge = closeMinX - 8.0
+        let customW: CGFloat = 68.0
+        let maxW: CGFloat = 46.0
+        let autoW: CGFloat = 50.0
+        let gap: CGFloat = 5.0
+        let pillH: CGFloat = 22.0
+        let pillY: CGFloat = (h - pillH) * 0.5
+
+        let customRect = CGRect(x: rightEdge - customW, y: pillY, width: customW, height: pillH)
+        let maxRect = CGRect(x: customRect.minX - gap - maxW, y: pillY, width: maxW, height: pillH)
+        let autoRect = CGRect(x: maxRect.minX - gap - autoW, y: pillY, width: autoW, height: pillH)
+        return ThermalFanPillRects(auto: autoRect, fullBlast: maxRect, custom: customRect, groupMinX: autoRect.minX)
+    }
+
+    private func drawFanControlPill(ctx: CGContext, rect: CGRect, title: String, active: Bool, pressed: Bool, accent: NSColor) {
+        let path = CGPath(roundedRect: rect, cornerWidth: 6.5, cornerHeight: 6.5, transform: nil)
+        ctx.saveGState()
+        if active {
+            let bot = accent.withAlphaComponent(pressed ? 0.42 : 0.24).cgColor
+            let top = accent.withAlphaComponent(pressed ? 0.54 : 0.36).cgColor
+            ctx.addPath(path)
+            ctx.clip()
+            if let grad = CGGradient(colorsSpace: Self.rgbColorSpace, colors: [bot, top] as CFArray, locations: [0.0, 1.0]) {
+                ctx.drawLinearGradient(
+                    grad,
+                    start: CGPoint(x: rect.midX, y: rect.minY),
+                    end: CGPoint(x: rect.midX, y: rect.maxY),
+                    options: []
+                )
+            }
+        } else {
+            let bgAlpha: CGFloat = pressed ? 0.22 : 0.10
+            ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: bgAlpha).cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+        }
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        let strokeColor = active
+            ? accent.withAlphaComponent(0.92).cgColor
+            : NSColor(calibratedWhite: 1.0, alpha: pressed ? 0.42 : 0.20).cgColor
+        ctx.setStrokeColor(strokeColor)
+        ctx.setLineWidth(active ? 1.05 : 0.8)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let textColor = active
+            ? NSColor(calibratedWhite: 0.99, alpha: 1.0)
+            : NSColor(calibratedWhite: 0.72, alpha: 1.0)
+        let fontSize: CGFloat = 8.4
+        let textW = measureTextWidth(title, size: fontSize, weight: .bold)
+        let textY = opticalTextY(size: fontSize, weight: .bold, centeredAt: rect.midY)
+        drawText(title, at: NSPoint(x: floor(rect.midX - textW * 0.5), y: textY), size: fontSize, weight: .bold, color: textColor)
+    }
+
+    // MARK: - 3. M2 Thermal & Fan Expanded Inspector (Die Avg/Peak + P/E/SoC Clusters + Temp Graph + Fan Gauge & Controls)
     private func drawThermalInspector(ctx: CGContext, rect: NSRect, accent: NSColor, dirtyRect: NSRect) {
         let w = rect.width
         let x0 = rect.minX
+        let showFanControls = fanControlState.enabled && metrics.fanAvailable
 
-        let z1W = floor(w * 0.195) // Die Avg + Peak + Thermal State
-        let z2W = floor(w * 0.245) // P-Core / E-Core / SoC Cluster Temps
-        let z3W = floor(w * 0.290) // Thermal History Sparkline
-        let z4W = w - z1W - z2W - z3W // Fan Telemetry Gauge
+        let z1W = floor(w * (showFanControls ? 0.175 : 0.195)) // Die Avg + Peak + Thermal State
+        let z2W = floor(w * (showFanControls ? 0.220 : 0.245)) // P-Core / E-Core / SoC Cluster Temps
+        let z3W = floor(w * (showFanControls ? 0.205 : 0.290)) // Thermal History Sparkline
+        let z4W = w - z1W - z2W - z3W                          // Fan Telemetry Gauge (+ AUTO/MAX/CUSTOM when enabled)
 
         // Zone 1: Avg & Peak + Thermal State
         let z1 = NSRect(x: x0, y: 0, width: z1W - 6, height: rect.height)
@@ -5232,13 +5674,66 @@ final class CockpitView: NSView {
             drawDivider(ctx: ctx, x: x0 + z1W + z2W + z3W - 2, height: rect.height)
         }
 
-        // Zone 4: Fan Telemetry Gauge
+        // Zone 4: Fan Telemetry Gauge (+ AUTO / MAX / CUSTOM pills when opt-in Fan Control is enabled)
         let z4 = NSRect(x: x0 + z1W + z2W + z3W + 6, y: 0, width: max(100, z4W - 6), height: rect.height)
         if dirtyRect.intersects(z4) {
-            let fanColor = metrics.fanRPM > 4000
-                ? NSColor(calibratedRed: 0.99, green: 0.62, blue: 0.24, alpha: 1.0)
-                : NSColor(calibratedRed: 0.56, green: 0.66, blue: 0.98, alpha: 1.0)
-            if metrics.fanAvailable {
+            let fanColor = metrics.fanRPM > 4500
+                ? NSColor(calibratedRed: 1.0, green: 0.44, blue: 0.26, alpha: 1.0)
+                : (metrics.fanRPM > 3200
+                    ? NSColor(calibratedRed: 0.99, green: 0.68, blue: 0.24, alpha: 1.0)
+                    : NSColor(calibratedRed: 0.56, green: 0.72, blue: 1.0, alpha: 1.0))
+
+            if metrics.fanAvailable && showFanControls {
+                let pills = thermalFanPillRects(in: bounds)
+                let gaugeMaxX = pills.groupMinX - 10.0
+                let gaugeW = max(90.0, gaugeMaxX - z4.minX)
+
+                let fanPct = metrics.fanMaxRPM > 0 ? min(100, Int(round((metrics.fanRPM / metrics.fanMaxRPM) * 100.0))) : 0
+                let rpmLabel = metrics.fanRPM < 100 ? "FAN 0" : String(format: "FAN %.0f", metrics.fanRPM)
+                drawRollingNumeric(
+                    ctx: ctx,
+                    key: "inspector.fan.rpm",
+                    text: rpmLabel,
+                    anchorX: z4.minX,
+                    y: 16.0,
+                    alignment: .left,
+                    size: 9.5,
+                    weight: .bold,
+                    color: metrics.fanRPM < 100 ? NSColor(calibratedWhite: 0.56, alpha: 1.0) : fanColor
+                )
+                drawTextRight("\(fanPct)%", rightX: gaugeMaxX, y: 16.0, size: 9.2, weight: .bold, color: fanColor, mono: true)
+
+                let subLabel: String
+                switch fanControlState.mode {
+                case .auto:
+                    subLabel = String(format: "MAX %.1fk", metrics.fanMaxRPM / 1000.0)
+                case .fullBlast:
+                    subLabel = "FULL"
+                case .custom(let tg):
+                    subLabel = String(format: "TGT %.1fk", tg / 1000.0)
+                }
+                let subW = measureTextWidth(subLabel, size: 7.8, weight: .semibold)
+                let barW = max(44.0, gaugeW - subW - 8.0)
+                let frac = metrics.fanMaxRPM > 0 ? CGFloat(min(1.0, max(0.0, metrics.fanRPM / metrics.fanMaxRPM))) : 0
+                drawRoundedBar(ctx: ctx, rect: CGRect(x: z4.minX, y: 6.0, width: barW, height: 5.5), fraction: frac, fillColor: fanColor)
+                drawTextRight(subLabel, rightX: gaugeMaxX, y: 4.0, size: 7.8, weight: .semibold, color: NSColor(calibratedWhite: 0.54, alpha: 1.0), mono: true)
+
+                // Segmented tactile pills: AUTO · MAX · CUSTOM
+                let autoAccent = NSColor(calibratedRed: 0.26, green: 0.82, blue: 0.98, alpha: 1.0)
+                let maxAccent  = NSColor(calibratedRed: 1.00, green: 0.38, blue: 0.30, alpha: 1.0)
+                let custAccent = NSColor(calibratedRed: 0.72, green: 0.54, blue: 1.00, alpha: 1.0)
+
+                let isAuto = (fanControlState.mode == .auto)
+                let isMax = (fanControlState.mode == .fullBlast)
+                let isCustom: Bool = {
+                    if case .custom = fanControlState.mode { return true }
+                    return false
+                }()
+
+                drawFanControlPill(ctx: ctx, rect: pills.auto, title: "AUTO", active: isAuto, pressed: fanPressedPill == .auto, accent: autoAccent)
+                drawFanControlPill(ctx: ctx, rect: pills.fullBlast, title: "MAX", active: isMax, pressed: fanPressedPill == .fullBlast, accent: maxAccent)
+                drawFanControlPill(ctx: ctx, rect: pills.custom, title: "CUSTOM", active: isCustom, pressed: fanPressedPill == .custom, accent: custAccent)
+            } else if metrics.fanAvailable {
                 let fanPct = metrics.fanMaxRPM > 0 ? min(100, Int(round((metrics.fanRPM / metrics.fanMaxRPM) * 100.0))) : 0
                 let rpmText = metrics.fanRPM < 100 ? "FAN 0 RPM (SILENT)" : String(format: "FAN %.0f RPM", metrics.fanRPM)
                 drawText(rpmText, at: NSPoint(x: z4.minX, y: 16.0), size: 9.5, weight: .bold, color: metrics.fanRPM < 100 ? NSColor(calibratedWhite: 0.56, alpha: 1.0) : fanColor, mono: true)
@@ -5253,6 +5748,318 @@ final class CockpitView: NSView {
                 drawText("No active cooling fan detected", at: NSPoint(x: z4.minX, y: 4.5), size: 8.0, weight: .medium, color: NSColor(calibratedWhite: 0.42, alpha: 1.0))
             }
         }
+    }
+
+    // MARK: - 3b. Interactive Custom Fan RPM Slider HUD (1004x30pt — Matches Native OLED Slider Aesthetic)
+    private struct FanSliderLayout {
+        let backRect: CGRect
+        let iconRect: CGRect
+        let trackRect: CGRect
+        let trackHitRect: CGRect
+        let readoutRect: CGRect
+        let autoRect: CGRect
+        let closeRect: CGRect
+    }
+
+    private func fanSliderLayout(for rect: NSRect) -> FanSliderLayout {
+        let h = rect.height
+        let backRect = CGRect(x: 6.0, y: 4.0, width: 62.0, height: h - 8.0)
+        let closeW: CGFloat = 28.0
+        let closeRect = CGRect(x: rect.width - 6.0 - closeW, y: 3.0, width: closeW, height: h - 6.0)
+        let autoW: CGFloat = 50.0
+        let autoRect = CGRect(x: closeRect.minX - 6.0 - autoW, y: 4.0, width: autoW, height: h - 8.0)
+
+        let readoutW: CGFloat = 86.0
+        let readoutRect = CGRect(x: autoRect.minX - 12.0 - readoutW, y: 0, width: readoutW, height: h)
+
+        let iconRect = CGRect(x: backRect.maxX + 14.0, y: 0, width: 22.0, height: h)
+        let trackX = iconRect.maxX + 10.0
+        let trackRight = readoutRect.minX - 14.0
+        let trackW = max(120.0, trackRight - trackX)
+        let trackRect = CGRect(x: trackX, y: (h - 9.0) * 0.5, width: trackW, height: 9.0)
+        // Generous hit area across icon + matrix + right margin so taps near 1200 or 7200 RPM ALWAYS register!
+        let trackHitRect = CGRect(x: backRect.maxX + 6.0, y: 0, width: max(120.0, readoutRect.minX - (backRect.maxX + 6.0)), height: h)
+
+        return FanSliderLayout(
+            backRect: backRect,
+            iconRect: iconRect,
+            trackRect: trackRect,
+            trackHitRect: trackHitRect,
+            readoutRect: readoutRect,
+            autoRect: autoRect,
+            closeRect: closeRect
+        )
+    }
+
+    private func fanRPM(forX x: CGFloat, trackRect: CGRect) -> Double {
+        let minR = fanControlState.minRPM > 0 ? fanControlState.minRPM : max(1000.0, metrics.fanMinRPM)
+        let maxR = fanControlState.maxRPM > minR ? fanControlState.maxRPM : max(minR + 500.0, metrics.fanMaxRPM)
+        let frac = max(0.0, min(1.0, Double((x - trackRect.minX) / max(1.0, trackRect.width))))
+        let raw = minR + frac * (maxR - minR)
+        if raw >= maxR - 25.0 { return maxR }
+        if raw <= minR + 25.0 { return minR }
+        return round(raw / 50.0) * 50.0
+    }
+
+    private func fanSliderAccent(fraction: CGFloat) -> NSColor {
+        if fraction >= 0.85 {
+            return NSColor(calibratedRed: 1.00, green: 0.42, blue: 0.30, alpha: 1.0)
+        } else if fraction >= 0.62 {
+            return NSColor(calibratedRed: 0.99, green: 0.66, blue: 0.24, alpha: 1.0)
+        } else {
+            return NSColor(calibratedRed: 0.56, green: 0.72, blue: 1.00, alpha: 1.0)
+        }
+    }
+
+    private func drawFanSliderHUD(ctx: CGContext, dirtyRect: NSRect) {
+        let layout = fanSliderLayout(for: bounds)
+        let minR = fanControlState.minRPM > 0 ? fanControlState.minRPM : max(1000.0, metrics.fanMinRPM)
+        let maxR = fanControlState.maxRPM > minR ? fanControlState.maxRPM : max(minR + 500.0, metrics.fanMaxRPM)
+        let span = max(1.0, maxR - minR)
+        let targetRPM = max(minR, min(maxR, fanSliderTargetRPM))
+        let targetFrac = CGFloat(max(0.0, min(1.0, (targetRPM - minR) / span)))
+        let actualFrac = CGFloat(max(0.0, min(1.0, (metrics.fanRPM - minR) / span)))
+        let accent = fanSliderAccent(fraction: targetFrac)
+        let thermAccent = tempColor(for: metrics.socTempC)
+
+        // 1. Left Back Badge ("‹ THERM") — matches Inspector left badge language identically
+        if dirtyRect.intersects(layout.backRect) {
+            let pressed = (fanSliderPressedButton == .back)
+            let path = CGPath(roundedRect: layout.backRect, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(thermAccent.withAlphaComponent(pressed ? 0.32 : 0.18).cgColor)
+            ctx.addPath(path)
+            ctx.fillPath()
+            ctx.setStrokeColor(thermAccent.withAlphaComponent(pressed ? 0.95 : 0.75).cgColor)
+            ctx.setLineWidth(0.9)
+            ctx.addPath(path)
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            let sym = cachedTintedSymbol("chevron.left", pointSize: 8.5, color: thermAccent)
+            let symW = sym?.size.width ?? 0
+            let gap: CGFloat = sym != nil ? 3.5 : 0
+            let title = "THERM"
+            let titleW = measureTextWidth(title, size: 8.6, weight: .bold)
+            let startX = floor(layout.backRect.midX - (symW + gap + titleW) * 0.5)
+            if let sym = sym {
+                let sz = sym.size
+                sym.draw(in: NSRect(x: startX, y: layout.backRect.midY - sz.height * 0.5, width: sz.width, height: sz.height))
+            }
+            let ty = opticalTextY(size: 8.6, weight: .bold, centeredAt: layout.backRect.midY)
+            drawText(title, at: NSPoint(x: startX + symW + gap, y: ty), size: 8.6, weight: .bold, color: thermAccent)
+        }
+
+        // 2. Live Spinning Turbine Fan Icon (rotation velocity physically coupled to RPM at 60 FPS!)
+        if dirtyRect.intersects(layout.iconRect),
+           let sym = cachedTintedSymbol("fan.fill", pointSize: 14.5, color: accent) {
+            let sz = sym.size
+            let angle: CGFloat = previewTimeOverride != nil ? -0.45 : fanSpinAngle
+            ctx.saveGState()
+            ctx.translateBy(x: layout.iconRect.midX, y: bounds.midY)
+            ctx.rotate(by: angle)
+            sym.draw(in: NSRect(x: -sz.width * 0.5, y: -sz.height * 0.5, width: sz.width, height: sz.height))
+            ctx.restoreGState()
+        }
+
+        // 3. 60 FPS Aerodynamic Wind-Tunnel Micro-LED Matrix Scrubber (Ultrathink-inspired with RPM-coupled slipstream!)
+        if dirtyRect.intersects(layout.trackHitRect) {
+            drawFanTurbineMatrixScrubber(
+                ctx: ctx,
+                trackBounds: layout.trackRect,
+                targetFrac: targetFrac,
+                actualFrac: actualFrac,
+                accent: accent,
+                flowPhase: previewTimeOverride != nil ? 4.2 : fanFlowPhase,
+                isDragging: fanSliderDragging
+            )
+        }
+
+        // 4. Right-Hand 60 FPS Rolling Target RPM Readout + Subtle Actual RPM Subline
+        if dirtyRect.intersects(layout.readoutRect) {
+            let rpmText = String(format: "%.0f RPM", targetRPM)
+            drawRollingNumeric(
+                ctx: ctx,
+                key: "fanslider.target",
+                text: rpmText,
+                anchorX: layout.readoutRect.maxX,
+                y: 15.5,
+                alignment: .right,
+                size: 11.2,
+                weight: .bold,
+                color: accent
+            )
+            let actualText = String(format: "ACT %.0f", metrics.fanRPM)
+            drawTextRight(actualText, rightX: layout.readoutRect.maxX, y: 4.5, size: 7.8, weight: .medium, color: NSColor(calibratedWhite: 0.50, alpha: 1.0), mono: true)
+        }
+
+        // 5. Quick AUTO Pill
+        if dirtyRect.intersects(layout.autoRect) {
+            let autoAccent = NSColor(calibratedRed: 0.26, green: 0.82, blue: 0.98, alpha: 1.0)
+            drawFanControlPill(
+                ctx: ctx,
+                rect: layout.autoRect,
+                title: "AUTO",
+                active: fanControlState.mode == .auto,
+                pressed: fanSliderPressedButton == .auto,
+                accent: autoAccent
+            )
+        }
+
+        // 6. Far-Right Close Button
+        if dirtyRect.intersects(layout.closeRect) {
+            drawMediaButton(ctx: ctx, rect: layout.closeRect, symbol: "xmark", pressed: fanSliderPressedButton == .close, accent: nil)
+        }
+    }
+
+    /// 60 FPS Aerodynamic Wind-Tunnel Micro-LED Matrix Scrubber for Fan RPM:
+    /// shares the exact Ultrathink 3-row micro-LED lattice & 2x-height glowing frontier cursor as the Media Scrubber,
+    /// with fan-specific chevron slipstream gusts whose velocity scales live with RPM + a physical-RPM catch-up pulse!
+    private func drawFanTurbineMatrixScrubber(
+        ctx: CGContext,
+        trackBounds: CGRect,
+        targetFrac: CGFloat,
+        actualFrac: CGFloat,
+        accent: NSColor,
+        flowPhase: Double,
+        isDragging: Bool
+    ) {
+        let rows = 3
+        let cell: CGFloat = isDragging ? 2.6 : 2.3
+        let gapX: CGFloat = 1.45
+        let gapY: CGFloat = isDragging ? 1.6 : 1.3
+        let pitchX = cell + gapX
+        let pitchY = cell + gapY
+
+        let totalH = CGFloat(rows) * cell + CGFloat(rows - 1) * gapY
+        let startY = floor((bounds.height - totalH) / 2.0)
+        let cols = max(16, Int(floor((trackBounds.width + gapX) / pitchX)))
+        let usedW = CGFloat(cols) * cell + CGFloat(cols - 1) * gapX
+        let startX = trackBounds.minX + floor((trackBounds.width - usedW) / 2.0)
+        let thumbX = startX + usedW * targetFrac
+        let actualX = startX + usedW * actualFrac
+        let showActualPulse = abs(actualFrac - targetFrac) > 0.025
+
+        // Reuse the cached 5-stop iridescent RGB palette harmonized around our current thermal-airflow accent
+        let accentKey = Self.quantizedColorKey(accent)
+        if accentKey != cachedMatrixPaletteKey || cachedMatrixLitPalette.isEmpty {
+            cachedMatrixPaletteKey = accentKey
+            var baseH: CGFloat = 0.58, baseS: CGFloat = 0.72, baseV: CGFloat = 0.96, baseA: CGFloat = 1.0
+            (accent.usingColorSpace(.deviceRGB) ?? accent).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
+            let hueShifts: [CGFloat] = [-0.075, -0.035, 0.0, 0.035, 0.075]
+            cachedMatrixLitPalette = hueShifts.map { shift in
+                var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
+                if h < 0 { h += 1.0 }
+                let col = NSColor(calibratedHue: h, saturation: min(0.94, max(0.56, baseS + 0.06)), brightness: min(1.0, max(0.86, baseV + 0.04)), alpha: 1.0)
+                let rgb = col.usingColorSpace(.deviceRGB) ?? col
+                return (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+            }
+            let sparkCol = (NSColor(calibratedHue: baseH, saturation: 0.18, brightness: 1.0, alpha: 1.0).usingColorSpace(.deviceRGB) ?? .white)
+            cachedMatrixSparkRGB = (sparkCol.redComponent, sparkCol.greenComponent, sparkCol.blueComponent)
+        }
+        let litPalette = cachedMatrixLitPalette
+        let sparkRGB = cachedMatrixSparkRGB
+
+        // Subtle OLED ambient slipstream under-glow behind the active airflow lattice
+        let activeW = max(0, thumbX - startX)
+        if activeW > 2.0 {
+            let glowRect = CGRect(x: startX, y: startY - 1.2, width: activeW, height: totalH + 2.4)
+            let glowPath = CGPath(roundedRect: glowRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(accent.withAlphaComponent(isDragging ? 0.18 : 0.11).cgColor)
+            ctx.addPath(glowPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // Draw 3-row wind-tunnel micro-LED matrix (middle row leads outer rows -> crisp aerodynamic '>' gusts!)
+        matrixDormantRectsScratch.removeAll(keepingCapacity: true)
+        ctx.saveGState()
+        let speedEnergyBoost = Double(targetFrac) * 0.16
+        for col in 0..<cols {
+            let cx = startX + CGFloat(col) * pitchX
+            let cellMidX = cx + cell * 0.5
+            let isLit = (cellMidX <= thumbX)
+            let distToHead = thumbX - cellMidX
+            let distToActual = abs(cellMidX - actualX)
+
+            for row in 0..<rows {
+                let cy = startY + CGFloat(row) * pitchY
+                let cellRect = CGRect(x: cx, y: cy, width: cell, height: cell)
+                // Aerodynamic chevron offset: center slipstream (row 1) leads top/bottom rows (0, 2)
+                let chevronLag: Double = (row == 1) ? 0.0 : 0.92
+
+                if isLit {
+                    // Primary high-velocity directional slipstream gust + secondary vortex shimmer
+                    let gust = sin(Double(col) * 0.42 - flowPhase - chevronLag)
+                    let vortex = sin(Double(col) * 0.19 - flowPhase * 0.58 + Double(row) * 1.25)
+                    let jetCore: Double = (row == 1) ? 0.10 : 0.0
+                    let headBoost = (distToHead >= 0 && distToHead < 20.0) ? (1.0 - Double(distToHead / 20.0)) * 0.40 : 0.0
+                    let dragBoost = isDragging ? 0.16 : 0.0
+
+                    let energy = min(1.0, max(0.22, 0.48 + 0.28 * gust + 0.14 * vortex + jetCore + headBoost + dragBoost + speedEnergyBoost))
+
+                    // Subtle hue shimmer along the slipstream
+                    let hueWave = (sin(Double(col) * 0.18 - flowPhase * 0.45 - chevronLag * 0.6) + 1.0) * 0.5
+                    let palIdx = min(litPalette.count - 1, max(0, Int(hueWave * Double(litPalette.count))))
+
+                    // Bright slipstream crest sparks (more frequent at higher RPM!) + crisp leading edge
+                    let sparkThreshold = 0.94 - Double(targetFrac) * 0.12
+                    if (gust > sparkThreshold && vortex > 0.25) || (distToHead >= 0 && distToHead < 5.0) {
+                        let a = CGFloat(min(1.0, energy + 0.22))
+                        ctx.setFillColor(red: sparkRGB.0, green: sparkRGB.1, blue: sparkRGB.2, alpha: a)
+                    } else if showActualPulse && distToActual < 3.0 {
+                        // Subtle bright physical-RPM catch-up wavefront inside the lit matrix
+                        ctx.setFillColor(red: sparkRGB.0, green: sparkRGB.1, blue: sparkRGB.2, alpha: 0.92)
+                    } else {
+                        let p = litPalette[palIdx]
+                        ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: CGFloat(energy))
+                    }
+                    ctx.fill(cellRect)
+                } else {
+                    // Dormant standby matrix ahead of target with faint aerodynamic draft ripples + actual-RPM catch-up dot
+                    if showActualPulse && distToActual < 3.0 {
+                        let p = litPalette[2]
+                        ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: 0.72)
+                        ctx.fill(cellRect)
+                    } else {
+                        let draft = sin(Double(col) * 0.34 - flowPhase * 0.65 - chevronLag)
+                        if draft > 0.78 {
+                            let p = litPalette[2]
+                            let ga = CGFloat(0.12 + (draft - 0.78) * 0.55)
+                            ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: ga)
+                            ctx.fill(cellRect)
+                        } else {
+                            matrixDormantRectsScratch.append(cellRect)
+                        }
+                    }
+                }
+            }
+        }
+        if !matrixDormantRectsScratch.isEmpty {
+            let baseGray: CGFloat = isDragging ? 0.18 : 0.13
+            ctx.setFillColor(red: baseGray, green: baseGray, blue: baseGray, alpha: 1.0)
+            ctx.fill(matrixDormantRectsScratch)
+        }
+        ctx.restoreGState()
+
+        // Glowing luminous frontier cursor (exact 2x matrix body height matching Media Scrubber!)
+        let cursorW: CGFloat = isDragging ? 4.8 : 3.4
+        let cursorH: CGFloat = isDragging ? 22.0 : 19.0
+        let clampedX = min(startX + usedW - cursorW * 0.3, max(startX + cursorW * 0.3, thumbX))
+        let cursorRect = CGRect(
+            x: clampedX - cursorW / 2.0,
+            y: bounds.height / 2.0 - cursorH / 2.0,
+            width: cursorW,
+            height: cursorH
+        )
+        let cursorPath = CGPath(roundedRect: cursorRect, cornerWidth: cursorW / 2.0, cornerHeight: cursorW / 2.0, transform: nil)
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: isDragging ? 8.5 : 5.5, color: accent.withAlphaComponent(isDragging ? 0.95 : 0.75).cgColor)
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.addPath(cursorPath)
+        ctx.fillPath()
+        ctx.restoreGState()
     }
 
     // MARK: - 4. Power & Battery Expanded Inspector (Sys/In/Batt Flow + 48s Watt Graph + Battery + Health/Cycles)
@@ -6031,13 +6838,14 @@ final class CockpitView: NSView {
             ctx.restoreGState()
             drawText("CONNECTED", at: NSPoint(x: textX + 7.5, y: 3.8), size: 7.5, weight: .bold, color: NSColor(calibratedWhite: 0.60, alpha: alpha), mono: true)
 
-            // Right: Sleek Mini Battery Chips (L / R / Case) with live color-coded fill bars
-            var chips: [(label: String, pctStr: String, pctVal: Int)] = []
+            // Right: Sleek Mini Battery Chips (L / R / Case) with live color-coded fill bars & charging bolts
+            let chargingGreen = NSColor(calibratedRed: 0.24, green: 0.94, blue: 0.56, alpha: 1.0)
+            var chips: [(label: String, pctStr: String, pctVal: Int, isCharging: Bool)] = []
             if let b = battery {
-                if let l = b.left { chips.append(("L", l, parsePercentInt(l))) }
-                if let r = b.right { chips.append(("R", r, parsePercentInt(r))) }
-                if let c = b.caseLevel { chips.append(("CASE", c, parsePercentInt(c))) }
-                if chips.isEmpty, let m = b.main { chips.append(("BAT", m, parsePercentInt(m))) }
+                if let l = b.left { chips.append(("L", l, parsePercentInt(l), b.isLeftCharging)) }
+                if let r = b.right { chips.append(("R", r, parsePercentInt(r), b.isRightCharging)) }
+                if let c = b.caseLevel { chips.append(("CASE", c, parsePercentInt(c), b.isCaseCharging)) }
+                if chips.isEmpty, let m = b.main { chips.append(("BAT", m, parsePercentInt(m), b.isMainCharging)) }
             }
 
             if !chips.isEmpty {
@@ -6050,7 +6858,9 @@ final class CockpitView: NSView {
                     let cr = CGRect(x: cx, y: 4.0, width: chipW, height: 22.0)
                     let cp = CGPath(roundedRect: cr, cornerWidth: 5.5, cornerHeight: 5.5, transform: nil)
                     let fillCol: NSColor
-                    if chip.pctVal < 18 {
+                    if chip.isCharging {
+                        fillCol = chargingGreen.withAlphaComponent(alpha)
+                    } else if chip.pctVal < 18 {
                         fillCol = NSColor(calibratedRed: 1.0, green: 0.34, blue: 0.32, alpha: alpha)
                     } else if chip.pctVal < 36 {
                         fillCol = NSColor(calibratedRed: 0.99, green: 0.72, blue: 0.22, alpha: alpha)
@@ -6062,11 +6872,29 @@ final class CockpitView: NSView {
                     ctx.setFillColor(NSColor(calibratedWhite: 0.14, alpha: alpha).cgColor)
                     ctx.addPath(cp)
                     ctx.fillPath()
+                    if chip.isCharging {
+                        ctx.setStrokeColor(chargingGreen.withAlphaComponent(0.55 * alpha).cgColor)
+                        ctx.setLineWidth(0.8)
+                        ctx.addPath(cp)
+                        ctx.strokePath()
+                    }
                     ctx.restoreGState()
 
-                    // Top row: Tag + Percentage
+                    // Top row: Tag + Optional Charging Bolt + Percentage
                     drawText(chip.label, at: NSPoint(x: cr.minX + 5.0, y: cr.minY + 10.5), size: 7.4, weight: .bold, color: NSColor(calibratedWhite: 0.62, alpha: alpha), mono: true)
-                    drawTextRight(chip.pctStr, rightX: cr.maxX - 5.0, y: cr.minY + 10.0, size: 8.4, weight: .bold, color: NSColor.white.withAlphaComponent(alpha), mono: true)
+                    let pctRightX = cr.maxX - 5.0
+                    let pctColor = chip.isCharging ? chargingGreen.withAlphaComponent(alpha) : NSColor.white.withAlphaComponent(alpha)
+                    drawTextRight(chip.pctStr, rightX: pctRightX, y: cr.minY + 10.0, size: 8.4, weight: .bold, color: pctColor, mono: true)
+                    if chip.isCharging, let bolt = cachedTintedSymbol("bolt.fill", pointSize: 7.2, color: chargingGreen) {
+                        let pctW = numericRoller.measureStaticWidth(chip.pctStr, font: Self.cachedFont(size: 8.4, weight: .bold, mono: true))
+                        let sz = bolt.size
+                        bolt.draw(
+                            in: NSRect(x: pctRightX - pctW - 1.5 - sz.width, y: cr.minY + 14.5 - sz.height * 0.5, width: sz.width, height: sz.height),
+                            from: .zero,
+                            operation: .sourceOver,
+                            fraction: alpha
+                        )
+                    }
 
                     // Bottom micro battery progress bar
                     let barR = CGRect(x: cr.minX + 5.0, y: cr.minY + 4.0, width: cr.width - 10.0, height: 3.6)
@@ -6293,44 +7121,23 @@ final class CockpitView: NSView {
                     isScrubbing: isScrubbingMedia
                 )
             } else {
-                // Universal Interactive Scrub Controls: [-10s] [◄ ───●─── ►] [+10s]
+                // Universal Interactive Broadcast/Shuttle Matrix Scrubber (YouTube / Browser / Stock Audio):
+                // [-10s] [‹ ░░░▒▓█│█▓▒░░░ ›] [+10s]
                 drawMediaButton(ctx: ctx, rect: r.skipBack, symbol: "gobackward.10", pressed: mediaPressedButton == .skipBack, accent: nil)
                 drawMediaButton(ctx: ctx, rect: r.skipFwd, symbol: "goforward.10", pressed: mediaPressedButton == .skipFwd, accent: nil)
 
-                let trackPath = CGPath(roundedRect: r.jogTrack, cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)
-                ctx.saveGState()
-                ctx.setFillColor(NSColor(calibratedWhite: 0.16, alpha: 1.0).cgColor)
-                ctx.addPath(trackPath)
-                ctx.fillPath()
-
-                let midX = r.jogTrack.midX
-                let thumbX = midX + (r.jogTrack.width / 2.0 - 6.0) * jogNormalizedOffset
-                if abs(jogNormalizedOffset) > 0.02 {
-                    let fillX = min(midX, thumbX)
-                    let fillW = abs(thumbX - midX)
-                    let fillColor = jogNormalizedOffset >= 0 ? accent : cyan
-                    ctx.setFillColor(fillColor.cgColor)
-                    ctx.fill(CGRect(x: fillX, y: r.jogTrack.minY, width: fillW, height: r.jogTrack.height))
-                }
-
-                ctx.setFillColor(NSColor(calibratedWhite: 0.30, alpha: 1.0).cgColor)
-                for i in 1...7 {
-                    let tx = r.jogTrack.minX + r.jogTrack.width * CGFloat(i) / 8.0
-                    ctx.fill(CGRect(x: tx, y: r.jogTrack.minY + 1, width: 1, height: r.jogTrack.height - 2))
-                }
-
-                let thumbR: CGFloat = isScrubbingMedia ? 7.0 : 5.5
-                let thumbColor = isScrubbingMedia ? (jogNormalizedOffset >= 0 ? accent : cyan) : NSColor.white
-                ctx.setFillColor(thumbColor.cgColor)
-                ctx.fillEllipse(in: CGRect(x: thumbX - thumbR, y: r.jogTrack.midY - thumbR, width: thumbR * 2, height: thumbR * 2))
-                ctx.restoreGState()
-
-                drawText("‹", at: NSPoint(x: r.jogHit.minX + 4, y: 8.0), size: 12, weight: .bold, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
-                drawTextRight("›", rightX: r.jogHit.maxX - 4, y: 8.0, size: 12, weight: .bold, color: NSColor(calibratedWhite: 0.45, alpha: 1.0))
-                if isScrubbingMedia && jogAccumulatedSec != 0 {
-                    let deltaLabel = String(format: "%+ds", jogAccumulatedSec)
-                    drawTextCentered(deltaLabel, centerX: r.jogTrack.midX, y: 18.0, size: 8.5, weight: .bold, color: jogAccumulatedSec > 0 ? accent : cyan, mono: true)
-                }
+                drawUniversalMatrixJogScrubber(
+                    ctx: ctx,
+                    trackBounds: r.jogTrack,
+                    hitBounds: r.jogHit,
+                    jogOffset: jogNormalizedOffset,
+                    accumulatedSec: jogAccumulatedSec,
+                    accent: accent,
+                    rewindAccent: cyan,
+                    nowTime: nowTime,
+                    isPlaying: mediaState.isPlaying,
+                    isJogging: isScrubbingMedia
+                )
             }
         }
 
@@ -6475,6 +7282,237 @@ final class CockpitView: NSView {
         ctx.addPath(cursorPath)
         ctx.fillPath()
         ctx.restoreGState()
+    }
+
+    /// Center-anchored Bi-Directional Broadcast / Shuttle Micro-LED Matrix Scrubber for YouTube, Browsers & Stock Audio:
+    /// - While playing (idle): live symmetric FFT broadcast waves radiate outward from the glowing center tape-head!
+    /// - While jogging right/left: directional '>' (accent) or '<' (rewind cyan) shuttle chevrons blast from center to cursor!
+    private func drawUniversalMatrixJogScrubber(
+        ctx: CGContext,
+        trackBounds: CGRect,
+        hitBounds: CGRect,
+        jogOffset: CGFloat,
+        accumulatedSec: Int,
+        accent: NSColor,
+        rewindAccent: NSColor,
+        nowTime: CFAbsoluteTime,
+        isPlaying: Bool,
+        isJogging: Bool
+    ) {
+        let rows = 3
+        let cell: CGFloat = isJogging ? 2.6 : 2.3
+        let gapX: CGFloat = 1.45
+        let gapY: CGFloat = isJogging ? 1.6 : 1.3
+        let pitchX = cell + gapX
+        let pitchY = cell + gapY
+
+        let totalH = CGFloat(rows) * cell + CGFloat(rows - 1) * gapY
+        let startY = floor((bounds.height - totalH) / 2.0)
+        let cols = max(14, Int(floor((trackBounds.width + gapX) / pitchX)))
+        let usedW = CGFloat(cols) * cell + CGFloat(cols - 1) * gapX
+        let startX = trackBounds.minX + floor((trackBounds.width - usedW) / 2.0)
+        let midX = startX + usedW * 0.5
+        let clampedOffset = max(-1.0, min(1.0, jogOffset))
+        let thumbX = midX + (usedW * 0.5 - 3.0) * clampedOffset
+        let isRewinding = (isJogging && clampedOffset < -0.02)
+        let activeTint = isRewinding ? rewindAccent : accent
+
+        // Compute live FFT energy from AudioSpectrumTap (0 extra CPU — already sampled for home waveform!)
+        var audioEnergy: Double = 0.0
+        if isPlaying && !waveformBands.isEmpty {
+            var sum: Float = 0
+            for b in waveformBands { sum += b }
+            audioEnergy = min(1.0, max(0.0, Double(sum) / Double(waveformBands.count) * 1.35))
+        }
+
+        // Reuse cached 5-stop iridescent palette harmonized around activeTint
+        let accentKey = Self.quantizedColorKey(activeTint)
+        if accentKey != cachedMatrixPaletteKey || cachedMatrixLitPalette.isEmpty {
+            cachedMatrixPaletteKey = accentKey
+            var baseH: CGFloat = 0.42, baseS: CGFloat = 0.78, baseV: CGFloat = 0.92, baseA: CGFloat = 1.0
+            (activeTint.usingColorSpace(.deviceRGB) ?? activeTint).getHue(&baseH, saturation: &baseS, brightness: &baseV, alpha: &baseA)
+            let hueShifts: [CGFloat] = [-0.085, -0.040, 0.0, 0.040, 0.085]
+            cachedMatrixLitPalette = hueShifts.map { shift in
+                var h = (baseH + shift).truncatingRemainder(dividingBy: 1.0)
+                if h < 0 { h += 1.0 }
+                let col = NSColor(calibratedHue: h, saturation: min(0.94, max(0.60, baseS + 0.06)), brightness: min(1.0, max(0.84, baseV + 0.05)), alpha: 1.0)
+                let rgb = col.usingColorSpace(.deviceRGB) ?? col
+                return (rgb.redComponent, rgb.greenComponent, rgb.blueComponent)
+            }
+            let sparkCol = (NSColor(calibratedHue: baseH, saturation: 0.20, brightness: 1.0, alpha: 1.0).usingColorSpace(.deviceRGB) ?? .white)
+            cachedMatrixSparkRGB = (sparkCol.redComponent, sparkCol.greenComponent, sparkCol.blueComponent)
+        }
+        let litPalette = cachedMatrixLitPalette
+        let sparkRGB = cachedMatrixSparkRGB
+
+        let t = isPlaying || isJogging ? nowTime : (mediaOverlayStartTime + 0.8)
+
+        // Subtle ambient OLED under-glow (centered broadcast halo when idle; directional shuttle beam when jogging!)
+        if isJogging && abs(thumbX - midX) > 3.0 {
+            let glowX = min(midX, thumbX)
+            let glowW = abs(thumbX - midX)
+            let glowRect = CGRect(x: glowX, y: startY - 1.2, width: glowW, height: totalH + 2.4)
+            let glowPath = CGPath(roundedRect: glowRect, cornerWidth: 4.0, cornerHeight: 4.0, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(activeTint.withAlphaComponent(0.18).cgColor)
+            ctx.addPath(glowPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        } else if isPlaying {
+            let haloW = usedW * CGFloat(0.46 + 0.30 * audioEnergy)
+            let glowRect = CGRect(x: midX - haloW * 0.5, y: startY - 1.0, width: haloW, height: totalH + 2.0)
+            let glowPath = CGPath(roundedRect: glowRect, cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(activeTint.withAlphaComponent(CGFloat(0.08 + 0.08 * audioEnergy)).cgColor)
+            ctx.addPath(glowPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // Draw 3-row bi-directional matrix
+        matrixDormantRectsScratch.removeAll(keepingCapacity: true)
+        ctx.saveGState()
+        let halfCols = max(1.0, Double(cols) * 0.5)
+        let jogMinX = min(midX, thumbX)
+        let jogMaxX = max(midX, thumbX)
+        let jogDirSign: Double = (clampedOffset >= 0) ? 1.0 : -1.0
+        let jogSpeed: Double = 6.0 + Double(abs(clampedOffset)) * 10.0
+
+        for col in 0..<cols {
+            let cx = startX + CGFloat(col) * pitchX
+            let cellMidX = cx + cell * 0.5
+            let distFromCenterNorm = min(1.0, abs(Double(cellMidX - midX)) / max(1.0, Double(usedW) * 0.5))
+            let radialCol = abs(Double(col) - halfCols)
+
+            for row in 0..<rows {
+                let cy = startY + CGFloat(row) * pitchY
+                let cellRect = CGRect(x: cx, y: cy, width: cell, height: cell)
+
+                if isJogging && abs(clampedOffset) > 0.02 {
+                    // Active Shuttle Jog Mode: directional '>' or '<' chevron wave streaming from center to thumb!
+                    let inShuttleSpan = (cellMidX >= jogMinX - 1.0 && cellMidX <= jogMaxX + 1.0)
+                    let chevronLag: Double = (row == 1) ? 0.0 : 0.90
+                    if inShuttleSpan {
+                        let distToCursor = abs(thumbX - cellMidX)
+                        let wave = sin(Double(col) * 0.48 * jogDirSign - t * jogSpeed - chevronLag)
+                        let headBoost = distToCursor < 18.0 ? (1.0 - Double(distToCursor / 18.0)) * 0.44 : 0.0
+                        let energy = min(1.0, max(0.28, 0.54 + 0.28 * wave + headBoost))
+                        let hueWave = (sin(Double(col) * 0.22 * jogDirSign - t * 4.5 - chevronLag * 0.5) + 1.0) * 0.5
+                        let palIdx = min(litPalette.count - 1, max(0, Int(hueWave * Double(litPalette.count))))
+                        if distToCursor < 5.0 || wave > 0.88 {
+                            ctx.setFillColor(red: sparkRGB.0, green: sparkRGB.1, blue: sparkRGB.2, alpha: CGFloat(min(1.0, energy + 0.20)))
+                        } else {
+                            let p = litPalette[palIdx]
+                            ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: CGFloat(energy))
+                        }
+                        ctx.fill(cellRect)
+                    } else {
+                        matrixDormantRectsScratch.append(cellRect)
+                    }
+                } else {
+                    // Broadcast Tape-Head Mode: symmetric FFT-reactive waves radiating outward from the center playhead!
+                    let bandIdx = min(max(0, waveformBands.count - 1), Int(distFromCenterNorm * Double(max(1, waveformBands.count))))
+                    let bandVal: Double = (isPlaying && !waveformBands.isEmpty) ? Double(waveformBands[bandIdx]) : 0.18
+                    let reach = isPlaying ? min(1.0, 0.28 + 0.44 * audioEnergy + 0.34 * bandVal) : 0.22
+                    let falloff = max(0.0, 1.0 - distFromCenterNorm / max(0.20, reach))
+
+                    if falloff > 0.04 {
+                        let chevronLag: Double = (row == 1) ? 0.0 : 0.72
+                        let outwardWave = sin(radialCol * 0.44 - t * 5.2 - chevronLag)
+                        let shimmer = sin(radialCol * 0.24 + t * 2.8 + Double(row) * 1.1)
+                        let centerCore = max(0.0, 1.0 - distFromCenterNorm * 3.2) * 0.36
+                        let rowBoost: Double = (row == 1) ? 0.12 : 0.0
+                        let energy = min(1.0, max(0.18, falloff * (0.48 + 0.30 * outwardWave + 0.14 * shimmer + rowBoost) + centerCore))
+
+                        let hueWave = (sin(radialCol * 0.22 - t * 3.2 + Double(row) * 0.45) + 1.0) * 0.5
+                        let palIdx = min(litPalette.count - 1, max(0, Int(hueWave * Double(litPalette.count))))
+
+                        if (isPlaying && outwardWave > 0.90 && falloff > 0.35) || distFromCenterNorm < 0.045 {
+                            ctx.setFillColor(red: sparkRGB.0, green: sparkRGB.1, blue: sparkRGB.2, alpha: CGFloat(min(1.0, energy + 0.18)))
+                        } else {
+                            let p = litPalette[palIdx]
+                            ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: CGFloat(energy))
+                        }
+                        ctx.fill(cellRect)
+                    } else if isPlaying {
+                        // Subtle outward ripple pulse along dormant outer edges
+                        let ripple = sin(radialCol * 0.32 - t * 3.4)
+                        if ripple > 0.78 {
+                            let p = litPalette[2]
+                            ctx.setFillColor(red: p.r, green: p.g, blue: p.b, alpha: CGFloat(0.14 + (ripple - 0.78) * 0.50))
+                            ctx.fill(cellRect)
+                        } else {
+                            matrixDormantRectsScratch.append(cellRect)
+                        }
+                    } else {
+                        matrixDormantRectsScratch.append(cellRect)
+                    }
+                }
+            }
+        }
+        if !matrixDormantRectsScratch.isEmpty {
+            let baseGray: CGFloat = isJogging ? 0.17 : 0.13
+            ctx.setFillColor(red: baseGray, green: baseGray, blue: baseGray, alpha: 1.0)
+            ctx.fill(matrixDormantRectsScratch)
+        }
+        ctx.restoreGState()
+
+        // Crisp subtle directional edge chevrons ('‹' rewind / '›' forward)
+        let leftChevColor = isRewinding ? rewindAccent : NSColor(calibratedWhite: 0.42, alpha: 1.0)
+        let rightChevColor = (isJogging && clampedOffset > 0.02) ? accent : NSColor(calibratedWhite: 0.42, alpha: 1.0)
+        let chevY = opticalTextY(size: 11.5, weight: .bold, centeredAt: bounds.midY)
+        drawText("‹", at: NSPoint(x: hitBounds.minX + 4.0, y: chevY), size: 11.5, weight: .bold, color: leftChevColor)
+        drawTextRight("›", rightX: hitBounds.maxX - 4.0, y: chevY, size: 11.5, weight: .bold, color: rightChevColor)
+
+        // Subtle center zero-detent hairline when actively jogging away from center
+        if isJogging && abs(thumbX - midX) > 8.0 {
+            ctx.saveGState()
+            ctx.setFillColor(NSColor(calibratedWhite: 1.0, alpha: 0.30).cgColor)
+            ctx.fill(CGRect(x: midX - 0.75, y: bounds.height * 0.5 - 6.5, width: 1.5, height: 13.0))
+            ctx.restoreGState()
+        }
+
+        // Glowing 2x-height luminous shuttle cursor (matches Music & Fan matrix scrubbers identically!)
+        let cursorW: CGFloat = isJogging ? 4.8 : 3.4
+        let cursorH: CGFloat = isJogging ? 22.0 : 19.0
+        let clampedX = min(startX + usedW - cursorW * 0.3, max(startX + cursorW * 0.3, thumbX))
+        let cursorRect = CGRect(
+            x: clampedX - cursorW * 0.5,
+            y: bounds.height * 0.5 - cursorH * 0.5,
+            width: cursorW,
+            height: cursorH
+        )
+        let cursorPath = CGPath(roundedRect: cursorRect, cornerWidth: cursorW * 0.5, cornerHeight: cursorW * 0.5, transform: nil)
+        ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: isJogging ? 8.5 : 5.5, color: activeTint.withAlphaComponent(isJogging ? 0.95 : 0.75).cgColor)
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.addPath(cursorPath)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        // Clean floating OLED jump badge (+15s / -10s) opposite the cursor when actively jogging
+        if isJogging && accumulatedSec != 0 {
+            let deltaLabel = String(format: "%+ds", accumulatedSec)
+            let lblW = measureTextWidth(deltaLabel, size: 8.4, weight: .bold)
+            let pillW = ceil(lblW) + 12.0
+            let pillH: CGFloat = 15.0
+            let pillCenterX = clampedOffset >= 0
+                ? max(startX + pillW * 0.5 + 4.0, midX - 28.0)
+                : min(startX + usedW - pillW * 0.5 - 4.0, midX + 28.0)
+            let pillRect = CGRect(x: floor(pillCenterX - pillW * 0.5), y: floor((bounds.height - pillH) * 0.5), width: pillW, height: pillH)
+            let pillPath = CGPath(roundedRect: pillRect, cornerWidth: pillH * 0.5, cornerHeight: pillH * 0.5, transform: nil)
+            ctx.saveGState()
+            ctx.setFillColor(NSColor.black.withAlphaComponent(0.86).cgColor)
+            ctx.addPath(pillPath)
+            ctx.fillPath()
+            ctx.setStrokeColor(activeTint.withAlphaComponent(0.85).cgColor)
+            ctx.setLineWidth(0.9)
+            ctx.addPath(pillPath)
+            ctx.strokePath()
+            ctx.restoreGState()
+            let dy = opticalTextY(size: 8.4, weight: .bold, centeredAt: pillRect.midY)
+            drawText(deltaLabel, at: NSPoint(x: floor(pillRect.midX - lblW * 0.5), y: dy), size: 8.4, weight: .bold, color: activeTint)
+        }
     }
 
     private func drawMediaButton(ctx: CGContext, rect: NSRect, symbol: String, pressed: Bool, accent: NSColor?) {
@@ -7516,6 +8554,34 @@ final class CockpitView: NSView {
         view.lyricTransitionStart = 0
         view.currentLyrics = nil
 
+        // 4c. Browser / YouTube Universal Bi-Directional Broadcast Matrix Jog Scrubber (idle broadcast + active jog!)
+        view.mediaState = NowPlayingState(
+            source: .universal,
+            title: "Inside Apple's M2 Silicon Architecture",
+            artist: "YouTube · Zen Browser",
+            album: "",
+            duration: 0,
+            elapsed: 0,
+            isPlaying: true,
+            canSeek: false,
+            artwork: nil,
+            appIcon: nil,
+            appBundleID: "app.zen-browser.zen",
+            fetchedAt: Date()
+        )
+        view.updateMediaAccentForCurrentTrack(animate: false)
+        view.isScrubbingMedia = false
+        view.jogNormalizedOffset = 0
+        view.jogAccumulatedSec = 0
+        saveFramed("media-overlay-browser.png")
+        view.isScrubbingMedia = true
+        view.jogNormalizedOffset = 0.62
+        view.jogAccumulatedSec = 20
+        saveFramed("media-overlay-browser-jog.png")
+        view.isScrubbingMedia = false
+        view.jogNormalizedOffset = 0
+        view.jogAccumulatedSec = 0
+
         // 5. Eyes-Free Volume & Keyboard Backlight Slider HUDs + Command Flashes + Rotating AirPods Pro 2 Toast
         view.activeHUD = .volume(value: 0.68, muted: false)
         saveFramed("slider-volume.png")
@@ -7541,9 +8607,18 @@ final class CockpitView: NSView {
         saveFramed("cockpit-mic-live.png")
         view.isSystemMicMuted = true
         saveFramed("cockpit-mic-muted.png")
-        // Worst-case crowded home view: AirPods connected + Active Mic Muted simultaneously
+        // Worst-case crowded home view: AirPods connected (Case charging!) + Active Mic Muted simultaneously
         view.connectedAirPodsName = "AirPods Pro"
-        view.connectedAirPodsBattery = BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "93%", right: "94%", caseLevel: "96%", main: nil)
+        view.connectedAirPodsBattery = BluetoothBatteryInfo(
+            deviceName: "AirPods Pro",
+            left: "93%",
+            right: "94%",
+            caseLevel: "65%",
+            main: nil,
+            isLeftCharging: false,
+            isRightCharging: false,
+            isCaseCharging: true
+        )
         saveFramed("cockpit-mic-airpods-muted.png")
         view.connectedAirPodsName = nil
         view.connectedAirPodsBattery = nil
@@ -7564,14 +8639,40 @@ final class CockpitView: NSView {
         saveFramed("inspector-ram.png")
         view.activeHUD = .inspector(.thermal)
         saveFramed("inspector-thermal.png")
+        view.fanControlState = FanControlSnapshot(
+            enabled: true,
+            helperInstalled: true,
+            available: true,
+            mode: .auto,
+            actualRPM: 2150,
+            targetRPM: 2150,
+            minRPM: 1200,
+            maxRPM: 7200
+        )
+        saveFramed("inspector-thermal-fanctl.png")
+        view.fanControlState.mode = .custom(rpm: 4650)
+        view.fanControlState.targetRPM = 4650
+        view.fanSliderTargetRPM = 4650
+        view.activeHUD = .fanSlider
+        saveFramed("slider-fan-rpm.png")
+        view.fanControlState = FanControlSnapshot()
         view.activeHUD = .inspector(.power)
         saveFramed("inspector-power.png")
         view.activeHUD = .inspector(.network)
         saveFramed("inspector-network.png")
 
-        // 6b. Interactive AirPods Pro 2 Control Inspector
+        // 6b. Interactive AirPods Pro 2 Control Inspector (with Case charging indicator)
         view.connectedAirPodsName = "AirPods Pro"
-        view.connectedAirPodsBattery = BluetoothBatteryInfo(deviceName: "AirPods Pro", left: "76%", right: "75%", caseLevel: "96%", main: nil)
+        view.connectedAirPodsBattery = BluetoothBatteryInfo(
+            deviceName: "AirPods Pro",
+            left: "76%",
+            right: "75%",
+            caseLevel: "65%",
+            main: nil,
+            isLeftCharging: false,
+            isRightCharging: false,
+            isCaseCharging: true
+        )
         view.airpodsControlSnapshot = AirPodsControlSnapshot(
             deviceID: 0,
             currentMode: .noiseCancellation,

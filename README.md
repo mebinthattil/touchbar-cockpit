@@ -36,7 +36,7 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 * **CPU &amp; RAM** — 48s rolling sparkline + per-core E/P load bars; segmented Activity Monitor bar (`Active` / `Wired` / `Compressed`) + swap alert badge. Tap for live expanded inspectors with top 3 processes (native `libproc` + `KERN_PROCARGS2`, zero `/bin/ps` forks).
 * **SoC Thermal &amp; Active Coding Harness Slot** — Live die temperature (`IOHIDEventSystemClient`) and SMC fan RPM (`AppleSMC`). Automatically splits 50/50 only while **Claude Code** (animated Clawd mascot), **Antigravity**, or **Codex** has an active session — tap the harness half for live context window %, quotas, cache hit %, and 24h model usage.
 * **Dual Power (1 Hz SMC)** — Real-time `PSTR` (system draw) and `PDTR` (charger pull) straight from `AppleSMC` every second.
-* **Network &amp; 70/30 AirPods Battery Split** — Live `↓ / ↑` throughput with dual sparklines and `T` (Tailscale) / `V` (VPN) / `P` (proxy) badges. When AirPods are connected, splits 70/30 with GPU-composited 60 FPS rotating AirPods + MagSafe Case icons and live buds + case percentages (automatically falling back to the last known cached case battery when the case lid is closed and asleep).
+* **Network &amp; 70/30 AirPods Battery Split** — Live `↓ / ↑` throughput with dual sparklines and `T` (Tailscale) / `V` (VPN) / `P` (proxy) badges. When AirPods are connected, splits 70/30 with GPU-composited 60 FPS rotating AirPods + MagSafe Case icons, live buds + case percentages, and event-driven emerald **`⚡`** charging indicators via native IOKit Accessory Power Sources (falling back to cached case battery when the case lid is closed and asleep).
 * **Album-Tinted Waveform &amp; Track-Change Art** — Native CoreAudio Process Tap + `vDSP` FFT waveform harmonized to the current song's album cover. On song changes, smoothly displays the new album cover for 2.8 seconds before crossfading back into the waveform.
 
 ### Interactive AirPods Pro 2 Control Center &amp; 60 FPS Connect Toast
@@ -45,17 +45,27 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 
 * **Tap the home AirPods slot** to open a persistent, full-width AirPods Control Inspector (60 FPS morph open/close, never auto-dismisses).
 * **Native Listening Mode Controls (`BTAudioHAL`)** — 1-tap instant switching between **Off**, **Transparent**, **Adaptive**, and **Noise Cancel** via native CoreAudio (`'lstm'`/`'lsms'`, < 1 ms, zero subprocesses), with live CoreAudio listeners so squeezing your AirPods stem or removing an earbud updates the Touch Bar in real time.
-* **60 FPS Rotating AirPods Pro 2 + Live In-Ear Detection** — Lazily loaded 360-frame transparent OLED sprite sheet (freed immediately on dismiss for 0 extra idle RAM) alongside `L` / `R` / `CASE` battery chips and live `BOTH IN EAR` / `LEFT IN EAR` / `RIGHT IN EAR` status.
+* **60 FPS Rotating AirPods Pro 2 + Live In-Ear &amp; Charging Detection** — Lazily loaded 360-frame transparent OLED sprite sheet (freed immediately on dismiss for 0 extra idle RAM) alongside `L` / `R` / `CASE` battery chips with real-time per-part **`⚡`** charging bolts + emerald rim highlights (zero-fork IOKit `IOPSCopyPowerSourcesByType` + `IOPSAccNotificationCreateRunLoopSource`) and live `BOTH IN EAR` / `LEFT IN EAR` / `RIGHT IN EAR` status.
 * **Event-Driven Connect Toast** — Automatically pops a 5.2s Dynamic Island toast with the 60 FPS rotating AirPods Pro 2 and battery levels whenever AirPods connect (zero polling).
 
-### Media Overlay, 60 FPS Word-Synced Lyrics &amp; Matrix Scrubber
+### Media Overlay, 60 FPS Word-Synced Lyrics &amp; Matrix Scrubbers
 <img src="docs/screenshots/media-overlay-lyrics.png" alt="Media Overlay with Album-Art Theme, 60fps Word-Synced Lyrics, and Matrix Scrubber" width="100%" />
 <img src="docs/screenshots/media-overlay.png" alt="Media Overlay with Expanded Animated Matrix Scrubber" width="100%" />
+<img src="docs/screenshots/media-overlay-browser.png" alt="YouTube & Browser Bi-Directional Broadcast Matrix Scrubber" width="100%" />
+<img src="docs/screenshots/media-overlay-browser-jog.png" alt="YouTube & Browser Active Directional Shuttle Jog Scrubber" width="100%" />
 
 * **Album-Art Dynamic Color Theming** — Samples the dominant OLED-vibrant hue from the current album cover once per track and smoothly crossfades across Play/Pause, the lyrics glow, the matrix scrubber, and the home waveform.
 * **Spotify-iOS Track Swipe + Full Multi-Artist Support** — Swipe left/right on the song metadata to skip to the Next / Previous track (removing dedicated prev/next buttons to expand lyrics to **360pt**). Fetches full collaborating artist lists per Spotify track ID with marquee scrolling.
 * **60 FPS Apple Music–Style Word-Synced Lyrics** — Sub-pixel feathered liquid-light sweep across words/syllables (TTML via Better Lyrics / Unison, with LRCLIB fallback) and Apple-style fade-out/fade-in line transitions. **Swipe left/right** on lyrics to jump lines; **hold 0.4s + slide** for live per-track **Sync Nudge** (`±0.1s` steps).
-* **Ultrathink-Inspired Animated Matrix Scrubber** — Lively 3-row iridescent micro-LED lattice harmonized to the album cover's palette with white-hot crest sparkles and a glowing playhead cursor (pauses cleanly when playback pauses).
+* **Ultrathink-Inspired Animated Matrix Scrubbers** — Lively 3-row iridescent micro-LED lattice harmonized to the album cover's palette with white-hot crest sparkles and a 2×-height glowing playhead cursor (pauses cleanly when playback pauses). For **YouTube, browsers, and universal macOS audio**, switches to a **Bi-Directional Broadcast &amp; Shuttle Matrix** with live FFT-reactive waves radiating from the center tape-head while playing and directional `>` / `<` chevron shuttle waves + floating `+20s` / `-10s` badge when jogging.
+
+### Hardware Fan Control &amp; 60 FPS Turbine Matrix Slider (Opt-In)
+<img src="docs/screenshots/inspector-thermal-fanctl.png" alt="Thermal Inspector with Opt-In AUTO / MAX / CUSTOM Fan Controls" width="100%" />
+<img src="docs/screenshots/slider-fan-rpm.png" alt="60 FPS Turbine Wind-Tunnel Micro-LED Matrix Fan RPM Slider" width="100%" />
+
+* **Off by Default (Zero `sudo` Out of the Box)** — TouchBarCockpit runs 100% unprivileged by default with a read-only Thermal Inspector. Enable **`Fan Control (SMC Helper)`** anytime from the Menu Bar for a one-time Touch ID / password install (and 1-click **`Uninstall Fan Helper…`** to remove it cleanly).
+* **Minimal, Auditable SMC Helper (`Sources/TouchBarFanCtl/main.c`)** — Dependency-free C binary installed to `/usr/local/libexec/touchbar-fanctl` (`root:wheel`, `0755`) with a `visudo`-validated `/etc/sudoers.d/touchbar-fanctl` rule. Strictly allowlisted to `status`, `auto`, `max`, or `rpm` clamped within your Mac's hardware `[F0Mn, F0Mx]` limits — cannot write arbitrary SMC keys.
+* **`AUTO` · `MAX` · `CUSTOM` Controls &amp; 60 FPS Turbine Matrix Slider** — Inside the expanded Thermals view, tap **`AUTO`**, **`MAX`** (full blast), or **`CUSTOM`** to open a 60 FPS aerodynamic wind-tunnel micro-LED matrix slider with an RPM-coupled spinning turbine icon, live velocity-scaled chevron slipstream gusts, rolling odometer target RPM, and a physical `ACTUAL` RPM catch-up wavefront. Automatically resets fans back to macOS **Auto** whenever TouchBarCockpit quits.
 
 ### Eyes-Free Volume, Display Brightness &amp; Keyboard Backlight Sliders
 <img src="docs/screenshots/slider-volume.png" alt="Volume Slider HUD" width="100%" />
@@ -100,9 +110,10 @@ Static buttons on glass without tactile feedback always lose to keyboard shortcu
 | **Swipe / Hold lyrics (Media)** | Swipe = jump prev/next line; Hold 0.4s + slide = live sync nudge (`±0.1s`) |
 | **Tap AirPods slot (Home)** | Morph open persistent AirPods Pro 2 Control Center (Off/Trans/Adaptive/ANC) |
 | **Tap any telemetry panel** | 60 FPS hero-morph into live expanded Inspector (CPU/RAM/Thermal/Agent/Power/Net) |
+| **Tap `AUTO` / `MAX` / `CUSTOM` (Thermal)** | Switch MacBook fan speed or open the 60 FPS Turbine Matrix RPM slider (opt-in) |
 | **Tap `LIVE` / `MUTED` (On-Call)** | Toggle OS-wide microphone mute across all real input devices |
 | **Single-tap `Fn`** | Pause cockpit &amp; restore macOS's native Touch Bar (tap `Fn` again to resume) |
-| **Menu bar Touch Bar icon** | Live summary, OS Mic Mute &amp; Idle Auto-Mute (opt-in), Keep Awake, Pause/Resume, Re-attach, Quit |
+| **Menu bar Touch Bar icon** | Live summary, OS Mic Mute &amp; Idle Auto-Mute, Fan Control (SMC Helper), Keep Awake, Pause/Resume, Re-attach, Quit |
 
 ---
 
